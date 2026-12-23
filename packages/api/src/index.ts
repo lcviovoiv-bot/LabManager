@@ -1,0 +1,141 @@
+import axios, { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from "axios";
+import type { ApiResponse } from "@labmanager/types";
+
+export interface AuthStorageAdapter {
+  getAccessToken: () => string | null;
+  getRefreshToken: () => string | null;
+  getGroupId: () => string | number | null;
+  setTokens: (accessToken: string, refreshToken?: string) => void;
+  clearAuth: () => void;
+  onLicenseReadOnly?: (reason: string) => void;
+}
+
+interface RetriableConfig extends InternalAxiosRequestConfig {
+  _retry?: boolean;
+}
+
+export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1") {
+  const http: AxiosInstance = axios.create({
+    baseURL,
+    timeout: 20000,
+  });
+
+  let isRefreshing = false;
+  let pendingQueue: Array<{
+    resolve: (token: string) => void;
+    reject: (err: unknown) => void;
+  }> = [];
+
+  const flushQueue = (error: unknown, token: string | null) => {
+    pendingQueue.forEach((p) => {
+      if (error || !token) {
+        p.reject(error);
+      } else {
+        p.resolve(token);
+      }
+    });
+    pendingQueue = [];
+  };
+
+  http.interceptors.request.use((config) => {
+    const token = adapter.getAccessToken();
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    const groupId = adapter.getGroupId();
+    if (groupId !== null && groupId !== undefined && String(groupId).trim() !== "") {
+      config.headers["X-Group-Id"] = String(groupId);
+    }
+    return config;
+  });
+
+  http.interceptors.response.use(
+    (response) => response,
+    async (error: AxiosError<ApiResponse>) => {
+      const status = error.response?.status;
+      const body = error.response?.data;
+      const originalConfig = error.config as RetriableConfig | undefined;
+
+      // 423 Locked (42301) -> License read-only downgrade banner
+      if (status === 423 || body?.code === 42301) {
+        adapter.onLicenseReadOnly?.(body?.message || "离线授权已过期或处于只读保护模式");
+        return Promise.reject(error);
+      }
+
+      // 401 Unauthorized -> automatic refresh-token retry queue
+      if (
+        status === 401 &&
+        originalConfig &&
+        !originalConfig._retry &&
+        !originalConfig.url?.includes("/auth/login") &&
+        !originalConfig.url?.includes("/auth/refresh")
+      ) {
+        const refreshToken = adapter.getRefreshToken();
+        if (!refreshToken) {
+          adapter.clearAuth();
+          return Promise.reject(error);
+        }
+
+        if (isRefreshing) {
+          return new Promise((resolve, reject) => {
+            pendingQueue.push({
+              resolve: (newToken: string) => {
+                originalConfig.headers.Authorization = `Bearer ${newToken}`;
+                resolve(http(originalConfig));
+              },
+              reject,
+            });
+          });
+        }
+
+        originalConfig._retry = true;
+        isRefreshing = true;
+
+        try {
+          const resp = await axios.post<ApiResponse<{ accessToken: string; refreshToken: string }>>(
+            `${baseURL}/auth/refresh`,
+            { refreshToken }
+          );
+          const { accessToken, refreshToken: nextRefresh } = resp.data.data;
+          adapter.setTokens(accessToken, nextRefresh);
+          flushQueue(null, accessToken);
+          originalConfig.headers.Authorization = `Bearer ${accessToken}`;
+          return http(originalConfig);
+        } catch (refreshErr) {
+          flushQueue(refreshErr, null);
+          adapter.clearAuth();
+          return Promise.reject(refreshErr);
+        } finally {
+          isRefreshing = false;
+        }
+      }
+
+      return Promise.reject(error);
+    }
+  );
+
+  /**
+   * Authenticated Blob downloader (replaces window.open which loses Authorization & X-Group-Id headers).
+   */
+  async function downloadWithAuth(url: string, fallbackFilename = "export.csv"): Promise<void> {
+    const normalizedUrl = url.startsWith("/api/v1") ? url.slice("/api/v1".length) : url;
+    const response = await http.get<Blob>(normalizedUrl, { responseType: "blob" });
+    const disposition = response.headers["content-disposition"] || "";
+    const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition);
+    const filename = match ? decodeURIComponent(match[1].replace(/"/g, "")) : fallbackFilename;
+
+    const blobUrl = URL.createObjectURL(response.data);
+    try {
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+
+  return { http, downloadWithAuth };
+}

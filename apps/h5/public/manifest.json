@@ -1,0 +1,9 @@
+{
+  "name": "LabManager 课题组移动工作台",
+  "short_name": "LabManager",
+  "start_url": "/h5/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#0f172a",
+  "icons": []
+}

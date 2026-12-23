@@ -1,0 +1,668 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.exceptions import AppError
+from app.models.core import SysAuditLog
+from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseRequest, Reimbursement
+from app.services.budget_service import BudgetService, compute_available, q2
+from app.utils.csv_safe import sanitize_csv_row
+from app.utils.invoice_parser import parse_invoice_ofd_bytes, parse_invoice_pdf_bytes
+from app.utils.reconcile_matcher import match_shadow_vs_school
+ACTIVE_EXCLUDED_STATUSES = ("REJECTED", "REVERSED")
+
+
+def is_invoice_active(db: Session, invoice_no: str) -> bool:
+    if not invoice_no or not invoice_no.strip():
+        return False
+    exists = db.execute(
+        select(Reimbursement.id)
+        .where(
+            Reimbursement.invoice_no == invoice_no.strip(),
+            Reimbursement.status.notin_(ACTIVE_EXCLUDED_STATUSES),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    return exists is not None
+
+
+def serialize_budget_item(item: BudgetItem, fund_name: str) -> dict[str, Any]:
+    budget_amt = q2(item.budget_amount)
+    frozen_amt = q2(item.frozen_amount)
+    used_amt = q2(item.used_amount)
+    avail_amt = compute_available(item)
+    exec_rate = (
+        float(((frozen_amt + used_amt) / budget_amt * Decimal("100")).quantize(Decimal("0.01")))
+        if budget_amt > Decimal("0.00")
+        else 0.0
+    )
+    return {
+        "id": item.id,
+        "fundId": item.fund_id,
+        "fundName": fund_name,
+        "category": item.category,
+        "budgetAmount": float(budget_amt),
+        "frozenAmount": float(frozen_amt),
+        "usedAmount": float(used_amt),
+        "availableAmount": float(avail_amt),
+        "executionRatePct": exec_rate,
+        "version": item.version,
+    }
+
+
+def serialize_reimbursement(r: Reimbursement) -> dict[str, Any]:
+    amt = q2(r.amount)
+    rev = q2(r.reversed_amount or Decimal("0.00"))
+    return {
+        "id": r.id,
+        "groupId": r.group_id,
+        "budgetItemId": r.budget_item_id,
+        "purchaseId": r.purchase_id,
+        "applicantId": r.applicant_id,
+        "invoiceNo": r.invoice_no,
+        "invoiceDate": r.invoice_date.isoformat() if r.invoice_date else None,
+        "sellerName": r.seller_name,
+        "sourceChannel": r.source_channel,
+        "amount": float(amt),
+        "reversedAmount": float(rev),
+        "netAmount": float(q2(amt - rev)),
+        "status": r.status,
+        "createdAt": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+class FinanceService:
+    @staticmethod
+    def create_fund(
+        db: Session,
+        group_id: int,
+        owner_id: int,
+        fund_code: str,
+        name: str,
+        source_type: str,
+        total_amount: Decimal,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> Fund:
+        total = q2(total_amount)
+        if total <= Decimal("0.00"):
+            raise AppError(400, 40001, "经费总额必须大于 0")
+        fund = Fund(
+            group_id=group_id,
+            fund_code=fund_code.strip(),
+            name=name.strip(),
+            source_type=source_type.strip().upper(),
+            total_amount=total,
+            owner_id=owner_id,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        db.add(fund)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise AppError(409, 40901, f"经费编号 {fund_code} 在本课题组已存在")
+        db.refresh(fund)
+        return fund
+
+    @staticmethod
+    def create_budget_item(
+        db: Session,
+        group_id: int,
+        fund_id: int,
+        category: str,
+        budget_amount: Decimal,
+    ) -> dict[str, Any]:
+        stmt = select(Fund).where(Fund.id == fund_id, Fund.group_id == group_id)
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
+        fund = db.execute(stmt).scalar_one_or_none()
+        if fund is None:
+            raise AppError(404, 40401, "所属经费不存在或不属于当前课题组")
+
+        amt = q2(budget_amount)
+        if amt <= Decimal("0.00"):
+            raise AppError(400, 40001, "科目预算金额必须大于 0")
+
+        allocated = db.execute(
+            select(func.coalesce(func.sum(BudgetItem.budget_amount), 0)).where(
+                BudgetItem.group_id == group_id,
+                BudgetItem.fund_id == fund_id,
+            )
+        ).scalar_one()
+        if q2(allocated) + amt > q2(fund.total_amount):
+            raise AppError(400, 40001, "各科目预算总额之和不可超过所属经费总额")
+
+        item = BudgetItem(
+            group_id=group_id,
+            fund_id=fund_id,
+            category=category.strip(),
+            budget_amount=amt,
+            frozen_amount=Decimal("0.00"),
+            used_amount=Decimal("0.00"),
+            version=0,
+        )
+        db.add(item)
+        db.commit()
+        db.refresh(item)
+        return serialize_budget_item(item, fund.name)
+
+    @staticmethod
+    def list_budget_items(db: Session, group_id: int) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(BudgetItem, Fund.name)
+            .join(Fund, Fund.id == BudgetItem.fund_id)
+            .where(BudgetItem.group_id == group_id)
+            .order_by(BudgetItem.id.asc())
+        ).all()
+        return [serialize_budget_item(item, fname) for item, fname in rows]
+
+    @staticmethod
+    def list_budget_ledger(db: Session, group_id: int, budget_item_id: int) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(BudgetLedger)
+            .where(
+                BudgetLedger.group_id == group_id,
+                BudgetLedger.budget_item_id == budget_item_id,
+            )
+            .order_by(BudgetLedger.id.asc())
+        ).scalars().all()
+        return [
+            {
+                "id": r.id,
+                "budgetItemId": r.budget_item_id,
+                "bizType": r.biz_type,
+                "refType": r.ref_type,
+                "refId": r.ref_id,
+                "amount": float(q2(r.amount)),
+                "balanceAfter": float(q2(r.balance_after)),
+                "remark": r.remark,
+                "operatorId": r.operator_id,
+                "createdAt": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def parse_voucher(db: Session, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+        if not raw_bytes:
+            raise AppError(400, 40001, "上传的凭证文件为空")
+        max_mb = get_settings().MAX_UPLOAD_MB
+        if len(raw_bytes) > max_mb * 1024 * 1024:
+            raise AppError(400, 40001, f"凭证文件大小超过 {max_mb}MB 限制")
+
+        ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
+        if ext == "ofd":
+            try:
+                parsed = parse_invoice_ofd_bytes(raw_bytes)
+            except Exception as exc:
+                raise AppError(400, 40001, f"OFD 数电票解析失败：{exc}")
+        elif ext == "pdf":
+            try:
+                parsed = parse_invoice_pdf_bytes(raw_bytes)
+            except ImportError:
+                # Fallback if pdfplumber is absent in minimal environments
+                parsed = {
+                    "channel": "EINVOICE",
+                    "invoiceNo": None,
+                    "amount": None,
+                    "date": None,
+                    "sellerName": None,
+                    "confidence": 0.0,
+                }
+            except Exception as exc:
+                raise AppError(400, 40001, f"PDF 电子发票解析失败：{exc}")
+        elif ext in ("jpg", "jpeg", "png"):
+            parsed = {
+                "channel": "OCR",
+                "invoiceNo": None,
+                "amount": None,
+                "date": None,
+                "sellerName": None,
+                "confidence": 0.0,
+            }
+        else:
+            raise AppError(400, 40001, "仅支持 PDF / OFD 电子发票或 JPG / PNG 凭证图片")
+
+        inv_no = parsed.get("invoiceNo")
+        parsed["duplicateWarning"] = is_invoice_active(db, inv_no) if inv_no else False
+        return parsed
+
+    @staticmethod
+    def submit_reimbursement(
+        db: Session,
+        group_id: int,
+        applicant_id: int,
+        budget_item_id: int,
+        invoice_no: str,
+        amount: Decimal,
+        seller_name: str | None = None,
+        invoice_date: date | None = None,
+        source_channel: str = "EINVOICE",
+        purchase_id: int | None = None,
+    ) -> dict[str, Any]:
+        inv = invoice_no.strip()
+        if not inv:
+            raise AppError(400, 40001, "发票号码不能为空")
+        amt = q2(amount)
+        if amt <= Decimal("0.00"):
+            raise AppError(400, 40001, "报销金额必须大于 0")
+
+        item = db.execute(
+            select(BudgetItem).where(BudgetItem.id == budget_item_id, BudgetItem.group_id == group_id)
+        ).scalar_one_or_none()
+        if item is None:
+            raise AppError(404, 40401, "预算科目不存在或不属于当前课题组")
+
+        if purchase_id is not None:
+            pr = db.execute(
+                select(PurchaseRequest).where(
+                    PurchaseRequest.id == purchase_id,
+                    PurchaseRequest.group_id == group_id,
+                )
+            ).scalar_one_or_none()
+            if pr is None:
+                raise AppError(404, 40401, "关联采购单不存在或不属于当前课题组")
+            if pr.budget_item_id != budget_item_id:
+                raise AppError(400, 40001, "关联采购单与所选预算科目不一致")
+
+        if is_invoice_active(db, inv):
+            raise AppError(409, 40901, f"发票号码 {inv} 已被有效/在途报销单使用，禁止重复报销")
+
+        reimb = Reimbursement(
+            group_id=group_id,
+            budget_item_id=budget_item_id,
+            purchase_id=purchase_id,
+            applicant_id=applicant_id,
+            invoice_no=inv,
+            invoice_date=invoice_date,
+            seller_name=seller_name.strip() if seller_name else None,
+            source_channel=(source_channel or "EINVOICE").upper(),
+            amount=amt,
+            reversed_amount=Decimal("0.00"),
+            status="PENDING",
+        )
+        db.add(reimb)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise AppError(409, 40901, f"发票号码 {inv} 并发重复提交，已被数据库唯一约束拦截")
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def list_reimbursements(db: Session, group_id: int) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(Reimbursement)
+            .where(Reimbursement.group_id == group_id)
+            .order_by(Reimbursement.id.desc())
+        ).scalars().all()
+        return [serialize_reimbursement(r) for r in rows]
+
+    @staticmethod
+    def approve_reimbursement(
+        db: Session,
+        group_id: int,
+        reimb_id: int,
+        approver_id: int,
+    ) -> dict[str, Any]:
+        reimb = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.id == reimb_id,
+                Reimbursement.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if reimb is None:
+            raise AppError(404, 40401, "报销单不存在或不属于当前课题组")
+        if reimb.status != "PENDING":
+            raise AppError(409, 40901, f"报销单当前状态为 {reimb.status}，不可重复审批")
+        if reimb.applicant_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：报销申请人不可审批本人单据")
+
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        claim = db.execute(
+            update(Reimbursement)
+            .where(
+                Reimbursement.id == reimb.id,
+                Reimbursement.group_id == group_id,
+                Reimbursement.status == "PENDING",
+            )
+            .values(status="APPROVED", updated_at=now_naive)
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "报销单已被其他审批人处理，请刷新重试")
+
+        release_freeze = Decimal("0.00")
+        if reimb.purchase_id is not None:
+            pr = db.execute(
+                select(PurchaseRequest).where(
+                    PurchaseRequest.id == reimb.purchase_id,
+                    PurchaseRequest.group_id == group_id,
+                )
+            ).scalar_one_or_none()
+            if pr is not None and pr.freeze_released == 0:
+                res_pr = db.execute(
+                    update(PurchaseRequest)
+                    .where(
+                        PurchaseRequest.id == pr.id,
+                        PurchaseRequest.group_id == group_id,
+                        PurchaseRequest.freeze_released == 0,
+                    )
+                    .values(freeze_released=1)
+                )
+                if res_pr.rowcount == 1:
+                    release_freeze = q2(pr.estimated_amount)
+
+        try:
+            BudgetService.consume(
+                db=db,
+                group_id=group_id,
+                budget_item_id=reimb.budget_item_id,
+                amount=q2(reimb.amount),
+                ref_type="REIMBURSEMENT",
+                ref_id=reimb.id,
+                operator_id=approver_id,
+                release_freeze_amount=release_freeze,
+                remark=f"报销单 #{reimb.id}（发票 {reimb.invoice_no}）审批核销",
+            )
+        except Exception:
+            db.rollback()
+            raise
+        db.expire(reimb)
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=approver_id,
+                action="REIMBURSEMENT_APPROVE",
+                resource_type="REIMBURSEMENT",
+                resource_id=str(reimb.id),
+                detail=json.dumps(
+                    {
+                        "invoiceNo": reimb.invoice_no,
+                        "amount": float(q2(reimb.amount)),
+                        "releasedFreeze": float(release_freeze),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        db.commit()
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def reject_reimbursement(
+        db: Session,
+        group_id: int,
+        reimb_id: int,
+        approver_id: int,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        reimb = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.id == reimb_id,
+                Reimbursement.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if reimb is None:
+            raise AppError(404, 40401, "报销单不存在或不属于当前课题组")
+        if reimb.status != "PENDING":
+            raise AppError(409, 40901, f"报销单当前状态为 {reimb.status}，不可驳回")
+        if reimb.applicant_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：报销申请人不可审批本人单据")
+
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        claim = db.execute(
+            update(Reimbursement)
+            .where(
+                Reimbursement.id == reimb.id,
+                Reimbursement.group_id == group_id,
+                Reimbursement.status == "PENDING",
+            )
+            .values(status="REJECTED", updated_at=now_naive)
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "报销单已被其他审批人处理，请刷新重试")
+        db.expire(reimb)
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=approver_id,
+                action="REIMBURSEMENT_REJECT",
+                resource_type="REIMBURSEMENT",
+                resource_id=str(reimb.id),
+                detail=json.dumps({"invoiceNo": reimb.invoice_no, "reason": reason}, ensure_ascii=False),
+            )
+        )
+        db.commit()
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def mark_paid_by_school(
+        db: Session,
+        group_id: int,
+        reimb_id: int,
+        operator_id: int,
+    ) -> dict[str, Any]:
+        reimb = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.id == reimb_id,
+                Reimbursement.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if reimb is None:
+            raise AppError(404, 40401, "报销单不存在或不属于当前课题组")
+        if reimb.status != "APPROVED":
+            raise AppError(409, 40901, "仅已核销（APPROVED）的报销单可标记学校财务已打款")
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        claim = db.execute(
+            update(Reimbursement)
+            .where(
+                Reimbursement.id == reimb.id,
+                Reimbursement.group_id == group_id,
+                Reimbursement.status == "APPROVED",
+            )
+            .values(status="PAID_BY_SCHOOL", updated_at=now_naive)
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "报销单状态已变更，请刷新重试")
+        db.expire(reimb)
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=operator_id,
+                action="REIMBURSEMENT_PAID",
+                resource_type="REIMBURSEMENT",
+                resource_id=str(reimb.id),
+                detail=json.dumps({"invoiceNo": reimb.invoice_no}, ensure_ascii=False),
+            )
+        )
+        db.commit()
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def reverse_reimbursement(
+        db: Session,
+        group_id: int,
+        reimb_id: int,
+        operator_id: int,
+        reverse_amount: Decimal | None = None,
+        reason: str = "学校财务退单/核减红字冲正",
+    ) -> dict[str, Any]:
+        reimb = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.id == reimb_id,
+                Reimbursement.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if reimb is None:
+            raise AppError(404, 40401, "报销单不存在或不属于当前课题组")
+        if reimb.status not in ("APPROVED", "PAID_BY_SCHOOL"):
+            raise AppError(409, 40901, f"当前状态 {reimb.status} 不可发起红字冲正")
+
+        already_reversed = q2(reimb.reversed_amount or Decimal("0.00"))
+        remaining_reversible = q2(Decimal(reimb.amount) - already_reversed)
+        if remaining_reversible <= Decimal("0.00"):
+            raise AppError(409, 40901, "该报销单已全额冲正，不可重复冲正")
+
+        amt = remaining_reversible if reverse_amount is None else q2(reverse_amount)
+        if amt <= Decimal("0.00") or amt > remaining_reversible:
+            raise AppError(400, 40001, f"冲正金额必须在 (0, {remaining_reversible}] 范围内")
+
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        claim = db.execute(
+            update(Reimbursement)
+            .where(
+                Reimbursement.id == reimb.id,
+                Reimbursement.group_id == group_id,
+                Reimbursement.status.in_(("APPROVED", "PAID_BY_SCHOOL")),
+                (Reimbursement.amount - Reimbursement.reversed_amount) >= amt,
+            )
+            .values(
+                reversed_amount=Reimbursement.reversed_amount + amt,
+                status=case(
+                    (Reimbursement.reversed_amount + amt >= Reimbursement.amount, "REVERSED"),
+                    else_=Reimbursement.status,
+                ),
+                updated_at=now_naive,
+            )
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "冲正并发冲突或可冲正余额不足，请刷新重试")
+
+        try:
+            BudgetService.reverse(
+                db=db,
+                group_id=group_id,
+                budget_item_id=reimb.budget_item_id,
+                amount=amt,
+                ref_type="REIMBURSEMENT",
+                ref_id=reimb.id,
+                operator_id=operator_id,
+                remark=f"报销单 #{reimb.id} 红字冲正：{reason}",
+            )
+        except Exception:
+            db.rollback()
+            raise
+
+        db.expire(reimb)
+        db.refresh(reimb)
+        new_reversed = q2(reimb.reversed_amount or Decimal("0.00"))
+
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=operator_id,
+                action="REIMBURSEMENT_REVERSE",
+                resource_type="REIMBURSEMENT",
+                resource_id=str(reimb.id),
+                detail=json.dumps(
+                    {
+                        "invoiceNo": reimb.invoice_no,
+                        "reverseAmount": float(amt),
+                        "cumulativeReversed": float(new_reversed),
+                        "fullReversed": reimb.status == "REVERSED",
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        db.commit()
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def export_shadow_ledger_csv(db: Session, group_id: int) -> str:
+        rows = db.execute(
+            select(Reimbursement, BudgetItem.category, Fund.name)
+            .join(BudgetItem, BudgetItem.id == Reimbursement.budget_item_id)
+            .join(Fund, Fund.id == BudgetItem.fund_id)
+            .where(Reimbursement.group_id == group_id)
+            .order_by(Reimbursement.id.asc())
+        ).all()
+
+        buf = io.StringIO()
+        buf.write("\ufeff")  # UTF-8 BOM for Excel
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "报销单ID",
+                "所属经费",
+                "预算科目",
+                "发票号码",
+                "开票日期",
+                "销方名称",
+                "凭证渠道",
+                "报销金额",
+                "已冲正金额",
+                "净核销金额",
+                "状态",
+                "提交时间",
+            ]
+        )
+        for r, category, fund_name in rows:
+            amt = q2(r.amount)
+            rev = q2(r.reversed_amount or Decimal("0.00"))
+            writer.writerow(
+                sanitize_csv_row(
+                    [
+                        r.id,
+                        fund_name,
+                        category,
+                        r.invoice_no,
+                        r.invoice_date.isoformat() if r.invoice_date else "",
+                        r.seller_name or "",
+                        r.source_channel,
+                        f"{amt:.2f}",
+                        f"{rev:.2f}",
+                        f"{q2(amt - rev):.2f}",
+                        r.status,
+                        r.created_at.isoformat() if r.created_at else "",
+                    ]
+                )
+            )
+        return buf.getvalue()
+
+    @staticmethod
+    def reconcile_with_school(
+        db: Session,
+        group_id: int,
+        school_records: list[dict[str, Any]],
+        day_tolerance: int = 3,
+    ) -> dict[str, Any]:
+        rows = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.group_id == group_id,
+                Reimbursement.status.in_(("APPROVED", "PAID_BY_SCHOOL")),
+            )
+        ).scalars().all()
+        shadow_records = [
+            {
+                "id": r.id,
+                "invoiceNo": r.invoice_no,
+                "amount": float(q2(Decimal(r.amount) - Decimal(r.reversed_amount or Decimal("0.00")))),
+                "date": (r.invoice_date or r.created_at.date()).isoformat(),
+                "sellerName": r.seller_name,
+            }
+            for r in rows
+        ]
+        return match_shadow_vs_school(shadow_records, school_records, day_tolerance=day_tolerance)

@@ -1,0 +1,426 @@
+openapi: 3.0.3
+info:
+  title: LabManager V2.0 API
+  version: 2.0.0
+  description: 高校课题组科研管理系统（纯内网私有化部署）全量接口契约，对应 docs/LabManager-开发文档-V2.0.md。
+servers:
+  - url: /api/v1
+    description: 内网 Nginx 反向代理入口
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    GroupIdHeader:
+      name: X-Group-Id
+      in: header
+      required: true
+      description: 当前操作的课题组 ID（租户隔离边界，非超管业务接口必填）
+      schema:
+        type: integer
+        format: int64
+  schemas:
+    ApiResponse:
+      type: object
+      properties:
+        code:
+          type: integer
+          description: "0 成功 / 40001 参数错误 / 40101 未登录 / 40301 无权或越权 / 40901 冲突或发票重复 / 40902 余额不足 / 42301 未激活或到期只读 / 50001 内部错误"
+        message:
+          type: string
+        data:
+          nullable: true
+        timestamp:
+          type: integer
+          format: int64
+
+security:
+  - BearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: 服务健康检查
+      security: []
+      responses:
+        '200': { description: OK }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: 账号密码登录（签发 30m AccessToken + 7d Redis RefreshToken）
+      security: []
+      responses:
+        '200': { description: 返回 TokenPair }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: 轮换刷新令牌
+      security: []
+      responses:
+        '200': { description: 返回新 TokenPair }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: 退出登录并删除 Redis 刷新令牌
+      responses:
+        '200': { description: 已退出 }
+
+  /auth/groups:
+    get:
+      tags: [Auth]
+      summary: 查询当前用户所属全部在组课题组与组内角色
+      responses:
+        '200': { description: 课题组列表 }
+
+  /dashboard/summary:
+    get:
+      tags: [M1-Dashboard]
+      summary: 工作台汇总（待办、执行率≥80%预警、低库存、30天临期、软阻断待核对数、近期进展）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 看板数据 }
+
+  /files/preview-url:
+    get:
+      tags: [M2-Files]
+      summary: 生成 kkFileView 纯内网离线预览与动态水印链接
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: objectUrl
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 预览 URL 与水印文本 }
+
+  /members:
+    get:
+      tags: [M3-Members]
+      summary: 查询本课题组成员列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 成员列表 }
+
+  /members/import:
+    post:
+      tags: [M3-Members]
+      summary: 批量导入课题组成员
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 导入统计 }
+
+  /members/{userId}/offboard-check:
+    get:
+      tags: [M3-Members]
+      summary: 离组清退 4 项阻断 Checklist 核查
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: userId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: Checklist 核查结果 }
+
+  /members/{userId}/offboard:
+    post:
+      tags: [M3-Members]
+      summary: 执行成员离组并秒级吊销 Redis 会话令牌
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: userId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 离组完成 }
+        '409': { description: 存在未清零阻断项 }
+
+  /notices:
+    get:
+      tags: [M3-Members]
+      summary: 查询组内公告列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 公告列表 }
+    post:
+      tags: [M3-Members]
+      summary: 发布组内公告
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 发布成功 }
+
+  /leaves:
+    post:
+      tags: [M3-Members]
+      summary: 提交请假申请（接入防自审/同人合并审批流）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 申请成功 }
+
+  /leaves/export:
+    get:
+      tags: [M3-Members]
+      summary: 导出课题组考勤请假 CSV
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: CSV 文件流 }
+
+  /projects:
+    get:
+      tags: [M4-Projects]
+      summary: 查询课题列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 课题列表 }
+    post:
+      tags: [M4-Projects]
+      summary: 课题立项
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 立项成功 }
+
+  /projects/{projectId}/status:
+    patch:
+      tags: [M4-Projects]
+      summary: 课题状态机流转（INITIATED/ACTIVE/PAUSED/CLOSED/TERMINATED）
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 状态更新成功 }
+
+  /projects/{projectId}/data:
+    post:
+      tags: [M4-Projects]
+      summary: 提交实验数据并计算 SHA-256 防篡改锁定
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 锁定成功 }
+
+  /progress-reports:
+    post:
+      tags: [M4-Projects]
+      summary: 提交周期进展报告并触发普通耗材 FEFO 软阻断扣减
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 提交成功并返回库存扣减或 PENDING_RECONCILE 提示 }
+
+  /funds:
+    post:
+      tags: [M5-Finance]
+      summary: 经费建档
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 建档成功 }
+
+  /budget-items:
+    get:
+      tags: [M5-Finance]
+      summary: 三态预算科目看板（预算/冻结/已用/可用/执行率）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 预算科目列表 }
+    post:
+      tags: [M5-Finance]
+      summary: 新增预算科目（校验科目之和 ≤ 经费总额）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 新增成功 }
+
+  /reimbursements/parse-voucher:
+    post:
+      tags: [M5-Finance]
+      summary: 上传数电票 PDF/OFD 直读或纸质拍照 OCR，并检查实例内发票号全局防重
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 解析字段与 duplicateWarning }
+
+  /reimbursements:
+    post:
+      tags: [M5-Finance]
+      summary: 提交报销单（全局发票号防重）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 提交成功 }
+        '409': { description: 发票号重复（40901） }
+
+  /reimbursements/{id}/approve:
+    post:
+      tags: [M5-Finance]
+      summary: 报销审批通过并同事务释放采购冻结 + 核销预算
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 核销成功 }
+
+  /reimbursements/{id}/reverse:
+    post:
+      tags: [M5-Finance]
+      summary: 学校财务退单/核减全额或差额红字冲正（写 REVERSAL 不可变流水）
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 冲正成功 }
+
+  /purchases:
+    get:
+      tags: [M6-Purchase]
+      summary: 查询采购申请列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 采购列表 }
+    post:
+      tags: [M6-Purchase]
+      summary: 提交采购申请（≥¥5,000 强制至少 3 家比价）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 提交成功 }
+
+  /purchases/{id}/approve:
+    post:
+      tags: [M6-Purchase]
+      summary: 采购审批通过并冻结预算额度（FREEZE）
+      parameters:
+        - { $ref: '#/components/parameters/GroupIdHeader' }
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: 审批并冻结成功 }
+
+  /instruments:
+    get:
+      tags: [M7-Instrument]
+      summary: 查询本组及实例内跨组共享（visibility=INSTANCE）仪器列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 仪器列表 }
+
+  /reservations:
+    post:
+      tags: [M7-Instrument]
+      summary: 提交仪器预约（行锁防冲突，冲突返回 40901 及空闲时段推荐）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 预约成功 }
+        '409': { description: 时段冲突并返回建议空闲时段 }
+
+  /materials:
+    get:
+      tags: [M8-Stock]
+      summary: 查询物料主档与汇总可用余量
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 物料列表 }
+    post:
+      tags: [M8-Stock]
+      summary: 新增物料主档（含 CAS 校验位校验）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 创建成功 }
+
+  /stock-batches:
+    post:
+      tags: [M8-Stock]
+      summary: 新批次入库并生成容器二维码编号
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 入库成功 }
+
+  /stock-batches/claim:
+    post:
+      tags: [M8-Stock]
+      summary: 危化/管控试剂即时扫码领用（强阻断 FEFO 扣减）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 领用成功 }
+
+  /achievements:
+    get:
+      tags: [M9-Achievements]
+      summary: 查询科研成果列表
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 成果列表 }
+    post:
+      tags: [M9-Achievements]
+      summary: 成果归档（DOI/专利号组内查重）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 归档成功 }
+
+  /notifications:
+    get:
+      tags: [M10-Notifications]
+      summary: 查询站内信列表与未读计数
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 通知列表 }
+
+  /admin/license/machine-code:
+    get:
+      tags: [M11-License]
+      summary: 超管获取宿主机硬件指纹机器码
+      responses:
+        '200': { description: 机器码与 3 项硬件因子哈希 }
+
+  /admin/license/status:
+    get:
+      tags: [M11-License]
+      summary: 超管查询离线授权状态、宽限期与剩余天数
+      responses:
+        '200': { description: License 状态 }
+
+  /admin/license/activate:
+    post:
+      tags: [M11-License]
+      summary: 超管导入 RSA-2048 签名的离线 License 激活系统
+      responses:
+        '200': { description: 激活成功 }
+
+  /approval-flows:
+    get:
+      tags: [M12-ApprovalFlow]
+      summary: 查询自定义审批流模板
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 审批流列表 }
+    post:
+      tags: [M12-ApprovalFlow]
+      summary: 保存自定义审批流模板
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: 保存成功 }
+
+  /group/export-archive:
+    get:
+      tags: [M12-Archive]
+      summary: 课题组全量数据归档 ZIP 导出（到期只读态永久开放）
+      parameters: [{ $ref: '#/components/parameters/GroupIdHeader' }]
+      responses:
+        '200': { description: ZIP 归档包 }

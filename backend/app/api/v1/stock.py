@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    TenantContext,
+    get_tenant_context,
+    require_roles,
+    require_writable_license,
+)
+from app.core.database import get_db
+from app.core.exceptions import ok
+from app.services.stock_service import StockService
+
+router = APIRouter(tags=["Stock"])
+
+
+class CreateMaterialRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    baseUnit: str = Field(min_length=1, max_length=16)
+    casNo: str | None = None
+    brand: str | None = None
+    specification: str | None = None
+    packSize: Decimal = Field(default=Decimal("1.00"), gt=0)
+    safetyStock: Decimal = Field(default=Decimal("0.00"), ge=0)
+    hazardLevel: int = Field(default=0, ge=0, le=2)
+
+
+class CreateBatchRequest(BaseModel):
+    materialId: int
+    initialQty: Decimal = Field(gt=0)
+    expireDate: date
+    location: str | None = None
+    batchCode: str | None = None
+
+
+class DirectClaimRequest(BaseModel):
+    materialId: int
+    quantity: Decimal = Field(gt=0)
+
+
+@router.post("/materials", dependencies=[Depends(require_writable_license)])
+def create_material(
+    req: CreateMaterialRequest,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = StockService.create_material(
+        db=db,
+        group_id=ctx.group_id,
+        name=req.name,
+        base_unit=req.baseUnit,
+        cas_no=req.casNo,
+        brand=req.brand,
+        specification=req.specification,
+        pack_size=req.packSize,
+        safety_stock=req.safetyStock,
+        hazard_level=req.hazardLevel,
+    )
+    return ok(data)
+
+
+@router.get("/materials")
+def list_materials(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(StockService.list_materials(db, ctx.group_id))
+
+
+@router.post("/stock-batches", dependencies=[Depends(require_writable_license)])
+def create_batch(
+    req: CreateBatchRequest,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = StockService.create_batch(
+        db=db,
+        group_id=ctx.group_id,
+        material_id=req.materialId,
+        initial_qty=req.initialQty,
+        expire_date=req.expireDate,
+        location=req.location,
+        batch_code=req.batchCode,
+    )
+    return ok(data)
+
+
+@router.get("/stock-batches/{batch_id}/label.svg")
+def get_batch_label_svg(
+    batch_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    svg = StockService.render_label_svg(db, ctx.group_id, batch_id)
+    return Response(content=svg.encode("utf-8"), media_type="image/svg+xml")
+
+
+@router.post("/stock-usages/claim", dependencies=[Depends(require_writable_license)])
+def direct_claim(
+    req: DirectClaimRequest,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    data = StockService.deduct_fefo(
+        db=db,
+        group_id=ctx.group_id,
+        material_id=req.materialId,
+        quantity=req.quantity,
+        source="DIRECT_CLAIM",
+        operator_id=ctx.user.user_id,
+    )
+    db.commit()
+    return ok(data)
+
+
+@router.get("/stock-usages/pending-reconcile")
+def list_pending_reconcile(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(StockService.list_pending_reconcile(db, ctx.group_id))
+
+
+class ReconcileUsageRequest(BaseModel):
+    remark: str = Field(default="", max_length=255)
+
+
+@router.post("/stock-usages/{usage_id}/reconcile", dependencies=[Depends(require_writable_license)])
+def resolve_pending_reconcile(
+    usage_id: int,
+    req: ReconcileUsageRequest | None = None,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = StockService.resolve_pending_reconcile(
+        db=db,
+        group_id=ctx.group_id,
+        usage_id=usage_id,
+        operator_id=ctx.user.user_id,
+        remark=(req.remark if req else ""),
+    )
+    return ok(data, message="库存差异已盘点核销")

@@ -1,0 +1,48 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.gemini/
+*.swp
+*.swo
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+!backend/app/core/vendor_public.pem
+*.key
+*.lic
+deploy/host-fingerprint.json
+
+# Java / Spring Boot (backend)
+backend/target/
+backend/build/
+backend/.gradle/
+*.class
+*.jar
+*.war
+*.log
+
+# Node / Vite (frontend-web & frontend-h5)
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+coverage/
+
+# Python (ocr-service)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+ocr-service/models/
+
+# Docker & Local Volumes
+deploy/data/
+deploy/backups/
+*.tar.gz

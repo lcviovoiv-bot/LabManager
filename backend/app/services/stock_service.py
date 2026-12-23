@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import json
+import secrets
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import AppError
+from app.models.core import SysAuditLog, SysGroupMember, SysRole, SysUser
+from app.models.lab import Material, Notification, StockBatch, StockUsage
+from app.services.budget_service import q2
+from app.utils.cas_validator import is_valid_cas
+from app.utils.label_generator import render_batch_label_svg
+
+
+class StockService:
+    """M8 耗材试剂台账与 FEFO 跨批次扣减引擎（V2.0 第 4.9 & 9.2 节）：
+    - 普通耗材（hazard_level < 2）：FEFO 跨批次扣减，余量不足时软阻断（扣至 0，差额写入 PENDING_RECONCILE 并通知库管/PI）。
+    - 管控试剂（hazard_level >= 2）：禁止通过进展报告扣减，必须即时扫码领用且余量不足时强阻断（40902）。
+    """
+
+    @staticmethod
+    def create_material(
+        db: Session,
+        group_id: int,
+        name: str,
+        base_unit: str,
+        cas_no: str | None = None,
+        brand: str | None = None,
+        specification: str | None = None,
+        pack_size: Decimal = Decimal("1.00"),
+        safety_stock: Decimal = Decimal("0.00"),
+        hazard_level: int = 0,
+    ) -> dict[str, Any]:
+        cas = cas_no.strip() if cas_no else None
+        if cas and not is_valid_cas(cas):
+            raise AppError(400, 40001, f"CAS 号校验位不合法：{cas}")
+        if hazard_level not in (0, 1, 2):
+            raise AppError(400, 40001, "危化品等级仅支持 0（普通）/ 1（一般危化品）/ 2（管控试剂）")
+
+        mat = Material(
+            group_id=group_id,
+            name=name.strip(),
+            cas_no=cas,
+            brand=brand.strip() if brand else None,
+            specification=specification.strip() if specification else None,
+            base_unit=base_unit.strip(),
+            pack_size=q2(pack_size),
+            safety_stock=q2(safety_stock),
+            hazard_level=hazard_level,
+        )
+        db.add(mat)
+        db.commit()
+        db.refresh(mat)
+        return {
+            "id": mat.id,
+            "name": mat.name,
+            "casNo": mat.cas_no,
+            "brand": mat.brand,
+            "specification": mat.specification,
+            "baseUnit": mat.base_unit,
+            "safetyStock": float(q2(mat.safety_stock)),
+            "hazardLevel": mat.hazard_level,
+            "totalRemaining": 0.0,
+            "lowStock": q2(mat.safety_stock) > Decimal("0.00"),
+        }
+
+    @staticmethod
+    def list_materials(db: Session, group_id: int) -> list[dict[str, Any]]:
+        today = date.today()
+        mats = db.execute(
+            select(Material).where(Material.group_id == group_id).order_by(Material.id.asc())
+        ).scalars().all()
+        rem_rows = db.execute(
+            select(StockBatch.material_id, func.coalesce(func.sum(StockBatch.remaining_qty), 0))
+            .where(
+                StockBatch.group_id == group_id,
+                StockBatch.status == 1,
+                StockBatch.expire_date >= today,
+            )
+            .group_by(StockBatch.material_id)
+        ).all()
+        rem_map = {mid: q2(val) for mid, val in rem_rows}
+        result = []
+        for m in mats:
+            total_rem = rem_map.get(m.id, Decimal("0.00"))
+            result.append(
+                {
+                    "id": m.id,
+                    "name": m.name,
+                    "casNo": m.cas_no,
+                    "brand": m.brand,
+                    "specification": m.specification,
+                    "baseUnit": m.base_unit,
+                    "safetyStock": float(q2(m.safety_stock)),
+                    "hazardLevel": m.hazard_level,
+                    "totalRemaining": float(total_rem),
+                    "lowStock": total_rem < q2(m.safety_stock),
+                }
+            )
+        return result
+
+    @staticmethod
+    def create_batch(
+        db: Session,
+        group_id: int,
+        material_id: int,
+        initial_qty: Decimal,
+        expire_date: date,
+        location: str | None = None,
+        batch_code: str | None = None,
+        in_date: date | None = None,
+    ) -> dict[str, Any]:
+        mat = db.execute(
+            select(Material).where(Material.id == material_id, Material.group_id == group_id)
+        ).scalar_one_or_none()
+        if mat is None:
+            raise AppError(404, 40401, "物料主档不存在或不属于当前课题组")
+
+        qty = q2(initial_qty)
+        if qty <= Decimal("0.00"):
+            raise AppError(400, 40001, "入库数量必须大于 0")
+
+        code = (
+            batch_code.strip()
+            if batch_code and batch_code.strip()
+            else f"LM-B{material_id}-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(2).upper()}"
+        )
+        batch = StockBatch(
+            group_id=group_id,
+            material_id=material_id,
+            batch_code=code,
+            initial_qty=qty,
+            remaining_qty=qty,
+            location=location.strip() if location else None,
+            in_date=in_date or date.today(),
+            expire_date=expire_date,
+            status=1,
+        )
+        db.add(batch)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise AppError(409, 40901, f"批次编号 {code} 已存在")
+        db.refresh(batch)
+        return {
+            "id": batch.id,
+            "materialId": batch.material_id,
+            "batchCode": batch.batch_code,
+            "initialQty": float(q2(batch.initial_qty)),
+            "remainingQty": float(q2(batch.remaining_qty)),
+            "location": batch.location,
+            "expireDate": batch.expire_date.isoformat(),
+            "status": batch.status,
+        }
+
+    @staticmethod
+    def render_label_svg(db: Session, group_id: int, batch_id: int) -> str:
+        row = db.execute(
+            select(StockBatch, Material)
+            .join(Material, Material.id == StockBatch.material_id)
+            .where(StockBatch.id == batch_id, StockBatch.group_id == group_id)
+        ).first()
+        if row is None:
+            raise AppError(404, 40401, "批次不存在或不属于当前课题组")
+        batch, mat = row
+        return render_batch_label_svg(
+            batch_code=batch.batch_code,
+            material_name=mat.name,
+            cas_no=mat.cas_no or "",
+            expire_date=batch.expire_date.isoformat(),
+            location=batch.location or "",
+            hazard_level=mat.hazard_level,
+        )
+
+    @staticmethod
+    def _notify_group_managers(db: Session, group_id: int, title: str, content: str) -> None:
+        mgr_ids = db.execute(
+            select(SysGroupMember.user_id)
+            .join(SysRole, SysRole.id == SysGroupMember.role_id)
+            .where(
+                SysGroupMember.group_id == group_id,
+                SysGroupMember.status == 1,
+                SysRole.role_code.in_(("PI", "GROUP_ADMIN")),
+            )
+        ).scalars().all()
+        for uid in mgr_ids:
+            db.add(
+                Notification(
+                    group_id=group_id,
+                    user_id=uid,
+                    category="STOCK",
+                    title=title,
+                    content=content,
+                )
+            )
+
+    @classmethod
+    def deduct_fefo(
+        cls,
+        db: Session,
+        group_id: int,
+        material_id: int,
+        quantity: Decimal,
+        source: str,
+        operator_id: int,
+        ref_id: int | None = None,
+    ) -> dict[str, Any]:
+        """按 FEFO（先到期先出）跨批次原子扣减库存。调用方负责最终 commit。"""
+        req_qty = q2(quantity)
+        if req_qty <= Decimal("0.00"):
+            raise AppError(400, 40001, "领用数量必须大于 0")
+
+        mat = db.execute(
+            select(Material).where(Material.id == material_id, Material.group_id == group_id)
+        ).scalar_one_or_none()
+        if mat is None:
+            raise AppError(404, 40401, "物料不存在或不属于当前课题组")
+
+        is_controlled = mat.hazard_level >= 2
+        if is_controlled and source == "PROGRESS_REPORT":
+            raise AppError(400, 40001, f"管控试剂【{mat.name}】禁止通过周报自动扣减，请走即时扫码领用审批通道")
+
+        today = date.today()
+        batches = db.execute(
+            select(StockBatch)
+            .where(
+                StockBatch.group_id == group_id,
+                StockBatch.material_id == material_id,
+                StockBatch.status == 1,
+                StockBatch.remaining_qty > Decimal("0.00"),
+                StockBatch.expire_date >= today,
+            )
+            .order_by(StockBatch.expire_date.asc(), StockBatch.id.asc())
+            .execution_options(populate_existing=True)
+        ).scalars().all()
+
+        total_avail = sum((q2(b.remaining_qty) for b in batches), Decimal("0.00"))
+        if is_controlled and total_avail < req_qty:
+            raise AppError(
+                409,
+                40902,
+                f"管控试剂【{mat.name}】账面余量不足（可用 {total_avail}{mat.base_unit}，申请 {req_qty}{mat.base_unit}），已强阻断",
+            )
+
+        remaining_need = req_qty
+        deducted_total = Decimal("0.00")
+        batch_details: list[dict[str, Any]] = []
+
+        for b in batches:
+            if remaining_need <= Decimal("0.00"):
+                break
+            # Atomic conditional deduction per batch to guarantee no negative stock under concurrency
+            for _ in range(4):
+                fresh_b = db.execute(
+                    select(StockBatch)
+                    .where(StockBatch.id == b.id, StockBatch.group_id == group_id)
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if fresh_b is None or fresh_b.status != 1 or q2(fresh_b.remaining_qty) <= Decimal("0.00"):
+                    break
+                take = min(q2(fresh_b.remaining_qty), remaining_need)
+                res = db.execute(
+                    update(StockBatch)
+                    .where(
+                        StockBatch.id == fresh_b.id,
+                        StockBatch.group_id == group_id,
+                        StockBatch.status == 1,
+                        StockBatch.remaining_qty >= take,
+                    )
+                    .values(
+                        remaining_qty=StockBatch.remaining_qty - take,
+                        status=case(
+                            (StockBatch.remaining_qty - take <= Decimal("0.00"), 2),
+                            else_=1,
+                        ),
+                    )
+                )
+                if res.rowcount == 1:
+                    db.add(
+                        StockUsage(
+                            group_id=group_id,
+                            material_id=material_id,
+                            batch_id=fresh_b.id,
+                            quantity=take,
+                            source=source,
+                            usage_status="DEDUCTED",
+                            ref_id=ref_id,
+                            operator_id=operator_id,
+                        )
+                    )
+                    deducted_total = q2(deducted_total + take)
+                    remaining_need = q2(remaining_need - take)
+                    batch_details.append({"batchId": fresh_b.id, "batchCode": fresh_b.batch_code, "taken": float(take)})
+                    break
+
+        if remaining_need > Decimal("0.00"):
+            if is_controlled:
+                # Concurrent drain caused shortage for controlled reagent -> rollback & hard block
+                raise AppError(
+                    409,
+                    40902,
+                    f"管控试剂【{mat.name}】并发扣减后余量不足（差额 {remaining_need}{mat.base_unit}），已强阻断",
+                )
+            # Soft-block for normal consumables: record PENDING_RECONCILE shortage & notify managers
+            db.add(
+                StockUsage(
+                    group_id=group_id,
+                    material_id=material_id,
+                    batch_id=None,
+                    quantity=remaining_need,
+                    source=source,
+                    usage_status="PENDING_RECONCILE",
+                    ref_id=ref_id,
+                    operator_id=operator_id,
+                )
+            )
+            cls._notify_group_managers(
+                db,
+                group_id,
+                title=f"库存差异待核对：{mat.name}",
+                content=f"物料【{mat.name}】触发软阻断扣减，账面不足 {remaining_need}{mat.base_unit}，请库管员盘点补录。",
+            )
+            db.flush()
+            return {
+                "materialId": material_id,
+                "materialName": mat.name,
+                "requested": float(req_qty),
+                "deducted": float(deducted_total),
+                "shortage": float(remaining_need),
+                "status": "PENDING_RECONCILE",
+                "batches": batch_details,
+                "tip": f"{mat.name}账面余量不足 {remaining_need}{mat.base_unit}，已记为待核对并通知库管员盘点。",
+            }
+
+        db.flush()
+        return {
+            "materialId": material_id,
+            "materialName": mat.name,
+            "requested": float(req_qty),
+            "deducted": float(deducted_total),
+            "shortage": 0.0,
+            "status": "DEDUCTED",
+            "batches": batch_details,
+            "tip": None,
+        }
+
+    @staticmethod
+    def list_pending_reconcile(db: Session, group_id: int) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(StockUsage, Material, SysUser)
+            .join(Material, Material.id == StockUsage.material_id)
+            .join(SysUser, SysUser.id == StockUsage.operator_id)
+            .where(
+                StockUsage.group_id == group_id,
+                StockUsage.usage_status == "PENDING_RECONCILE",
+            )
+            .order_by(StockUsage.id.desc())
+        ).all()
+        return [
+            {
+                "id": u.id,
+                "materialId": m.id,
+                "materialName": m.name,
+                "shortageQty": float(q2(u.quantity)),
+                "baseUnit": m.base_unit,
+                "operatorName": usr.real_name,
+                "source": u.source,
+                "createdAt": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u, m, usr in rows
+        ]
+
+    @staticmethod
+    def resolve_pending_reconcile(
+        db: Session,
+        group_id: int,
+        usage_id: int,
+        operator_id: int,
+        remark: str = "",
+    ) -> dict[str, Any]:
+        usage = db.execute(
+            select(StockUsage).where(
+                StockUsage.id == usage_id,
+                StockUsage.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if usage is None:
+            raise AppError(404, 40401, "库存差异记录不存在或不属于当前课题组")
+        if usage.usage_status != "PENDING_RECONCILE":
+            raise AppError(409, 40901, f"当前记录状态为 {usage.usage_status}，无需重复核销")
+
+        usage.usage_status = "RECONCILED"
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=operator_id,
+                action="STOCK_RECONCILE",
+                resource_type="STOCK_USAGE",
+                resource_id=str(usage.id),
+                detail=json.dumps(
+                    {
+                        "materialId": usage.material_id,
+                        "shortageQty": float(q2(usage.quantity)),
+                        "remark": remark.strip(),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        db.commit()
+        db.refresh(usage)
+        return {
+            "id": usage.id,
+            "materialId": usage.material_id,
+            "status": usage.usage_status,
+            "shortageQty": float(q2(usage.quantity)),
+        }

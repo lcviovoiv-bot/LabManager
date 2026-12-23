@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.api.deps import (
+    TenantContext,
+    get_tenant_context,
+    require_roles,
+    require_writable_license,
+)
+from app.core.database import get_db
+from app.core.exceptions import ok
+from app.services.instrument_service import InstrumentService
+
+router = APIRouter(tags=["Instruments"])
+
+
+class CreateInstrumentRequest(BaseModel):
+    assetCode: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+    model: str | None = None
+    location: str | None = None
+    managerId: int | None = None
+    visibility: str = Field(default="GROUP")
+    needApproval: bool = Field(default=False)
+    maxHoursOnce: int = Field(default=4, ge=1, le=72)
+
+
+class CreateReservationRequest(BaseModel):
+    instrumentId: int
+    startTime: datetime
+    endTime: datetime
+    note: str | None = None
+
+
+@router.post("/instruments", dependencies=[Depends(require_writable_license)])
+def create_instrument(
+    req: CreateInstrumentRequest,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = InstrumentService.create_instrument(
+        db=db,
+        group_id=ctx.group_id,
+        manager_id=req.managerId or ctx.user.user_id,
+        asset_code=req.assetCode,
+        name=req.name,
+        model=req.model,
+        location=req.location,
+        visibility=req.visibility,
+        need_approval=req.needApproval,
+        max_hours_once=req.maxHoursOnce,
+    )
+    return ok(data)
+
+
+@router.get("/instruments")
+def list_instruments(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(InstrumentService.list_visible_instruments(db, ctx.group_id))
+
+
+@router.post("/reservations", dependencies=[Depends(require_writable_license)])
+def create_reservation(
+    req: CreateReservationRequest,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    data = InstrumentService.create_reservation(
+        db=db,
+        group_id=ctx.group_id,
+        user_id=ctx.user.user_id,
+        instrument_id=req.instrumentId,
+        start_time=req.startTime,
+        end_time=req.endTime,
+        note=req.note,
+    )
+    return ok(data)
+
+
+@router.get("/reservations")
+def list_reservations(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(InstrumentService.list_reservations(db, ctx.group_id))
+
+
+@router.post("/reservations/{resv_id}/approve", dependencies=[Depends(require_writable_license)])
+def approve_reservation(
+    resv_id: int,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return ok(InstrumentService.approve_reservation(db, ctx.group_id, resv_id, ctx.user.user_id))
+
+
+@router.post("/reservations/{resv_id}/check-in", dependencies=[Depends(require_writable_license)])
+def check_in_reservation(
+    resv_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(InstrumentService.check_in(db, ctx.group_id, resv_id, ctx.user.user_id))
+
+
+@router.post("/reservations/{resv_id}/complete", dependencies=[Depends(require_writable_license)])
+def complete_reservation(
+    resv_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        InstrumentService.complete_or_cancel(
+            db, ctx.group_id, resv_id, ctx.user.user_id, ctx.role_code, "COMPLETED"
+        )
+    )
+
+
+@router.post("/reservations/{resv_id}/cancel", dependencies=[Depends(require_writable_license)])
+def cancel_reservation(
+    resv_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        InstrumentService.complete_or_cancel(
+            db, ctx.group_id, resv_id, ctx.user.user_id, ctx.role_code, "CANCELLED"
+        )
+    )

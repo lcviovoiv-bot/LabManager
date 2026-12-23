@@ -1,0 +1,12 @@
+{
+  "name": "labmanager-monorepo",
+  "private": true,
+  "packageManager": "pnpm@9.12.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @labmanager/web dev",
+    "dev:h5": "pnpm --filter @labmanager/h5 dev",
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm -r build",
+    "codegen:api": "pnpm --filter @labmanager/types codegen"
+  }
+}
