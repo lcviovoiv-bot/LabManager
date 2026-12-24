@@ -17,6 +17,13 @@ Thumbs.db
 *.lic
 deploy/host-fingerprint.json
 
+# Python packaging
+*.egg-info/
+backend/.coverage
+
+# HTTPS certificates (never commit private keys/certs)
+deploy/certs/
+
 # Java / Spring Boot (backend)
 backend/target/
 backend/build/

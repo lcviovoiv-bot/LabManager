@@ -1,0 +1,36 @@
+# 构建上下文为仓库根目录（deploy/docker-compose.yml: context: ..）
+# 后端镜像仅需 backend/ 与 db/，排除无关目录与本地产物，减小上下文并避免泄密
+.git
+.github
+.gitignore
+.gemini
+.idea
+.vscode
+.DS_Store
+**/.DS_Store
+node_modules
+**/node_modules
+**/dist
+**/dist-ssr
+**/.vite
+apps
+packages
+docs
+deploy
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.coverage
+**/.venv
+**/venv
+**/*.egg-info
+backend/tests
+deploy/data
+*.log
+*.tar.gz
+*.lic
+*.pem
+!backend/app/core/vendor_public.pem
+*.key
+.env
+.env.*

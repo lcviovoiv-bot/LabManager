@@ -23,6 +23,32 @@ fi
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/labmanager}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
+
+# ---- 安全校验：避免误删系统目录或非法保留天数 ----
+if [[ -z "$BACKUP_DIR" || "$BACKUP_DIR" != /* ]]; then
+  echo "ERROR: BACKUP_DIR must be an absolute path, got: '${BACKUP_DIR}'" >&2
+  exit 1
+fi
+BACKUP_DIR="${BACKUP_DIR%/}"
+if [[ -z "$BACKUP_DIR" || ${#BACKUP_DIR} -lt 6 ]]; then
+  echo "ERROR: BACKUP_DIR is too shallow to be safe: '${BACKUP_DIR}'" >&2
+  exit 1
+fi
+case "$BACKUP_DIR" in
+  /|/bin|/sbin|/usr|/etc|/var|/home|/root|/boot|/lib|/lib64|/opt|/dev|/proc|/sys|/tmp|/private|/System|/Applications|/Users|/Library)
+    echo "ERROR: refusing unsafe BACKUP_DIR: '${BACKUP_DIR}'" >&2
+    exit 1
+    ;;
+esac
+if [[ -n "${HOME:-}" && "$BACKUP_DIR" == "$HOME" ]]; then
+  echo "ERROR: refusing to use HOME as BACKUP_DIR: '${BACKUP_DIR}'" >&2
+  exit 1
+fi
+if [[ ! "$RETENTION_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETENTION_DAYS must be a positive integer, got: '${RETENTION_DAYS}'" >&2
+  exit 1
+fi
+
 STAMP="$(date +%Y%m%d_%H%M%S)"
 STAGING="${BACKUP_DIR}/.${STAMP}.tmp"
 TARGET="${BACKUP_DIR}/${STAMP}"
@@ -64,6 +90,16 @@ fi
 mv "$STAGING" "$TARGET"
 
 echo "[5/5] Pruning backups older than ${RETENTION_DAYS} days..."
-find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +"$RETENTION_DAYS" -exec rm -rf {} +
+# 仅清理符合 YYYYMMDD_HHMMSS 命名的时间戳备份目录与超过 1 天的残留 .tmp 暂存目录，不触碰其他文件
+find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d \
+  -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]' \
+  -mtime +"$RETENTION_DAYS" -print0 | while IFS= read -r -d '' old_dir; do
+    echo "  Removing expired backup: ${old_dir}"
+    rm -rf -- "$old_dir"
+  done
+find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name '.*.tmp' -mtime +1 -print0 | while IFS= read -r -d '' stale_tmp; do
+  echo "  Removing stale staging dir: ${stale_tmp}"
+  rm -rf -- "$stale_tmp"
+done
 
 echo "Backup finished atomically: ${TARGET}"

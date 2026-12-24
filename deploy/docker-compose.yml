@@ -16,8 +16,10 @@ services:
       - ../apps/web/dist:/usr/share/nginx/html/web:ro
       - ../apps/h5/dist:/usr/share/nginx/html/h5:ro
     depends_on:
-      - backend
-      - kkfileview
+      backend:
+        condition: service_healthy
+      kkfileview:
+        condition: service_started
 
   backend:
     image: labmanager-backend:latest
@@ -32,9 +34,10 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in deploy/.env}@${REDIS_HOST:-redis}:${REDIS_PORT:-6379}/0
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET (>=32 chars) must be set in deploy/.env}
       INITIAL_SUPERADMIN_PASSWORD: ${INITIAL_SUPERADMIN_PASSWORD:?INITIAL_SUPERADMIN_PASSWORD (>=12 chars) must be set in deploy/.env}
+      # MinIO 对象存储为可选增强组件（--profile full），标准档使用本地文件卷 ./data/files
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-labmanager}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in deploy/.env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
       MINIO_BUCKET: ${MINIO_BUCKET:-labmanager-files}
       HOST_FINGERPRINT_PATH: /run/labmanager/host-fingerprint.json
       LICENSE_STORAGE_DIR: /var/lib/labmanager/license
@@ -53,9 +56,17 @@ services:
       mysql:
         condition: service_healthy
       redis:
-        condition: service_started
-      minio:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
 
   kkfileview:
     image: keking/kkfileview:4.4.0
@@ -90,15 +101,26 @@ services:
     command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set in deploy/.env}"]
     volumes:
       - ./data/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in deploy/.env}
 
+  # MinIO 为可选对象存储增强组件，仅在 --profile full 下启动
   minio:
     image: minio/minio:latest
+    profiles: ["full"]
     container_name: labmanager-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-labmanager}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in deploy/.env}
+      # 注意：Compose 会对整份文件做变量插值，此处不能用 :?，否则标准档启动也会被阻断；
+      # 启用 --profile full 时必须设置 MINIO_SECRET_KEY（见 deploy/.env.example）
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-}
     volumes:
       - ./data/minio:/data
 

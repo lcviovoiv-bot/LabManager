@@ -39,7 +39,7 @@ if [[ -f "$ENV_FILE" ]]; then
   ok "已找到环境配置: deploy/.env"
   # shellcheck disable=SC1090
   set -a; source "$ENV_FILE"; set +a
-  for var in JWT_SECRET INITIAL_SUPERADMIN_PASSWORD MYSQL_PASSWORD MYSQL_ROOT_PASSWORD REDIS_PASSWORD MINIO_SECRET_KEY; do
+  for var in JWT_SECRET INITIAL_SUPERADMIN_PASSWORD MYSQL_PASSWORD MYSQL_ROOT_PASSWORD REDIS_PASSWORD; do
     val="${!var:-}"
     if [[ -z "$val" ]]; then
       fail "deploy/.env 中 ${var} 未配置（Fail-Fast 将拒绝启动）"
@@ -49,6 +49,16 @@ if [[ -f "$ENV_FILE" ]]; then
       ok "强密钥已配置: ${var}"
     fi
   done
+  # MinIO 为 --profile full 可选增强组件，标准档不强制要求
+  if [[ -n "${MINIO_SECRET_KEY:-}" ]]; then
+    if [[ "$MINIO_SECRET_KEY" == *change_me* || "$MINIO_SECRET_KEY" == *REPLACE_WITH* ]]; then
+      fail "deploy/.env 中 MINIO_SECRET_KEY 仍为弱占位值"
+    else
+      ok "可选组件密钥已配置: MINIO_SECRET_KEY"
+    fi
+  else
+    warn "deploy/.env 中 MINIO_SECRET_KEY 未配置（标准档可不配置；启用 --profile full 前请补齐）"
+  fi
   if [[ -n "${JWT_SECRET:-}" && ${#JWT_SECRET} -lt 32 ]]; then
     fail "JWT_SECRET 长度不足 32 字符（当前 ${#JWT_SECRET}）"
   fi

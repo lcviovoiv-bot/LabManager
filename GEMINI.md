@@ -29,19 +29,19 @@
 ## 2. 项目核心约束（摘自 V2.0，无需重复通读全文）
 
 - **部署形态**：纯内网私有化部署（校园网 / VPN），**严禁依赖公网 API、微信小程序或公网域名**。
-- **技术栈（标准档优先）**：
-  - `frontend-web/`：Vue 3.4+ + TypeScript + Vite + Element Plus
-  - `frontend-h5/`：Vue 3 + TypeScript + Vite + Vant 4（响应式 H5/PWA，原生拍照与扫码）
-  - `backend/`：Java 17 + Spring Boot 3.2+（模块化单体，MySQL 8.0 + Redis 7.x + MinIO + Outbox 表 + ShedLock）
-  - `ocr-service/`：Python 3 + FastAPI + PaddleOCR + `pdfplumber`/OFD 解析（数电票直读优先于 OCR）
-  - `deploy/`：Docker Compose（标准档 + `--profile full` 增强档：RabbitMQ / ES / XXL-JOB / ClamAV）、Nginx、kkFileView
-- **交付分期**：当前优先推进 **一期 V1.0 MVP**（多租户 RBAC、M1 工作台、M3 成员/请假/导入、M4 课题/进展/交接、M5 三态经费与数电票报销、M8 物料批次与软阻断扣减、M10 站内信/邮件、M11 宿主机离线授权、基础备份）。
+- **技术栈（V2.0 收敛版，标准档优先）**：
+  - `apps/web/`（`@labmanager/web`）：Vue 3.5 + TypeScript + Vite + Element Plus（PC 端）
+  - `apps/h5/`（`@labmanager/h5`）：Vue 3 + TypeScript + Vite + Vant 4（响应式 H5/PWA，原生拍照与扫码）
+  - `packages/types/`、`packages/api/`：pnpm workspace 共享类型与请求层（统一鉴权、401 无感刷新、423 License 只读拦截、Blob 下载）
+  - `backend/`：Python 3.11+ FastAPI 单体（SQLAlchemy 2.0 + Alembic 自动迁移 + pytest；MySQL 8.0 + Redis 7.x；内置数电票 PDF/OFD 解析、CAS 校验、二维码标签与对账工具）
+  - `deploy/`：Docker Compose（标准档 + `--profile full` 增强档：MinIO / RabbitMQ / ES / ClamAV）、Nginx、kkFileView
+- **功能范围（已落地）**：M1 工作台、M2 共享文件（水印预览/版本/回收站）、M3 成员/请假/离组清退、M4 课题/进展/交接、M5 三态经费与数电票报销、M6 采购分级比价与状态机、M7 仪器预约、M8 物料批次/二维码标签/软阻断与盘点核销、M9 成果与归档、M10 消息通知、M11 宿主机离线授权、M12 审批流配置/审计/租户管理。
 
 ### 不可违背的业务硬约束
 1. **两级隔离（N:M）**：实例（License 边界）→ 课题组（数据隔离边界，通过 `X-Group-Id` + `sys_group_member` 强制校验）；超级管理员默认不可查看课题组业务数据。
 2. **三态预算与不可变流水**：`可用余额 = budget_amount - frozen_amount - used_amount >= 0`，必须事务 + 乐观锁更新并同步追加 `budget_ledger`；报销发票号全局防重；退单/核减走红字冲正，原记录不可删改。
 3. **耗材主档/批次分离与软阻断**：`material` + `stock_batch`（FEFO 扣减）；普通耗材在进展报告中库存不足时**不阻断提交**，扣至 0 并将差额记为 `PENDING_RECONCILE`；管控/危化品强制即时领用 + 审批 + 强阻断。
-4. **统一审批流**：必须强制执行「严禁自审（自动升级）」与「同人节点自动合并」。
+4. **统一审批流**：必须强制执行「严禁自审（自动升级）」与「同人节点自动合并」；审批流节点可通过 `PUT /api/v1/approval-flows/{bizType}` 配置（角色/金额分支）。
 5. **离线授权（Docker）**：绝不读容器内虚拟 MAC，仅读宿主机只读挂载的硬件指纹（3 中 2 容错 + 7 天宽限期 + DB/宿主机双写防时间回拨）；到期只读，永久保留数据查看与全量导出。
 
 ---
@@ -52,12 +52,16 @@
 LabManager/
 ├── .gemini/              # Gemini CLI 模型路由配置与分级子代理
 ├── docs/                 # 需求与设计文档（V2.0 为唯一权威基准）
-├── backend/              # Spring Boot 后端服务（JDK 17）
-├── frontend-web/         # PC 端前端（Vue 3 + Element Plus）
-├── frontend-h5/          # 移动端 H5/PWA（Vue 3 + Vant 4）
-├── ocr-service/          # Python FastAPI 电子发票直读与 PaddleOCR 服务
+├── backend/              # Python FastAPI 单体服务（SQLAlchemy 2.0 + Alembic + pytest）
+├── apps/
+│   ├── web/              # PC 端前端（Vue 3 + Element Plus）
+│   └── h5/               # 移动端 H5/PWA（Vue 3 + Vant 4）
+├── packages/
+│   ├── types/            # @labmanager/types 共享类型
+│   └── api/              # @labmanager/api 请求层与拦截器
 ├── db/                   # MySQL 8.0 建表 DDL、迁移脚本与种子数据
 ├── deploy/               # Docker Compose、Nginx、离线指纹采集与备份脚本
+├── .github/workflows/    # CI（MySQL 8.0 + Redis 7 + pytest + pnpm typecheck/build）
 └── Makefile              # 快捷启动命令（含不同模型档位入口）
 ```
 

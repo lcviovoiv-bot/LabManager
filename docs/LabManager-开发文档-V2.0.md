@@ -941,3 +941,52 @@ sequenceDiagram
 - 宿主机指纹采集脚本与 Docker 离线部署/运维手册
 - 电子发票解析与 PaddleOCR 模板/字典配置文档
 - 测试用例（含并发预约、预算冻结/冲正、软阻断扣减、授权宽限期专项测试）与验收标准
+
+---
+
+## 15. 实现落地说明（代码与本文档对齐记录）
+
+> 本节记录 V2.0 落地实现中相对需求描述的工程化约定与细化规则，作为开发/测试/运维的共同基准；与正文冲突时以本节为准。
+
+### 15.1 技术栈与模块编号
+
+- 后端为 **Python 3.11+ FastAPI 单体**（SQLAlchemy 2.0 + Alembic，迁移 `0001`→`0002`→`0003`），前端为 **pnpm workspace Monorepo**：`packages/types`、`packages/api`、`apps/web`（Element Plus）、`apps/h5`（Vant 4）。
+- 模块编号以正文第 4 章为准：**M2 课题组共享文件、M10 消息通知中心、M11 授权与激活管理、M12 系统设置与审计**（前端菜单与权限标识已统一）。
+- 文件存储标准档落本地卷 `FILE_STORAGE_DIR`（`./data/files`），MinIO 为 `--profile full` 可选增强组件；下载统一走 `GET /api/v1/files/{id}/download`（鉴权 Header 或短时 `?token=`），禁止直连对象存储。
+
+### 15.2 角色与权限（`sys_permission` 共 17 项）
+
+| 权限标识 | 说明 | 允许角色 |
+|---|---|---|
+| `audit:group_view` | 查看本组审计日志 | PI |
+| `budget:manage` | 经费建档、预算配置、冻结/解冻/冲正 | PI、财务管理员 |
+| `member:manage` | 成员管理、角色分配、离组、请假审批 | PI、课题组管理员 |
+| `purchase:approve` / `reimbursement:approve` | 采购/报销审批 | PI、课题组管理员、财务管理员 |
+| `flow:configure` | 审批流模板配置 | PI |
+| 其余业务权限（文件、课题、进展、仪器、库存、成果、通知等） | 按正文 5.2 矩阵 | PI、课题组管理员、成员按需 |
+
+- 权限校验通过 `require_permission(perm_code)` 查 `sys_role_permission` 表，表为空时回退静态矩阵 `_ROLE_PERMISSIONS`；实例级接口仅超级管理员可访问（`/api/v1/admin/*`）。
+- 登录返回 `memberships`，前端以 `X-Group-Id` 切换课题组并携带当前角色；离组/改角色/禁用会递增 `token_version` 并吊销 Redis 会话。
+
+### 15.3 统一审批流引擎（`ApprovalService`）
+
+- 节点定义支持 `roleCodes`（或 `roles`）、`approverIds`、`minAmount`（金额分支）与 `skipSelf`；默认模板按业务类型内置，可通过 `GET/PUT /api/v1/approval-flows/{bizType}` 查询与覆盖。
+- 审批人解析严格执行「严禁自审」：候选审批人等于发起人时自动跳过并升级至上一级（兜底 PI）；连续相同审批人自动去重合并。
+- 审批实例 `approval_instance` + 待办 `approval_task`；终审通过后返回 `isFinal=true` 并触发业务回调（如预算冻结、交接生效）；支持驳回、撤销在途实例。
+- 采购、报销、请假、课题交接、贵重仪器预约统一复用该引擎。
+
+### 15.4 状态机与关键业务规则
+
+- **采购单**：`PENDING → APPROVED → ORDERED → ARRIVED → ACCEPTED → CLOSED`，`PENDING/APPROVED/ORDERED` 可 `CANCELLED`；`CANCELLED/CLOSED` 自动释放未核销冻结；审批通过按预算科目冻结 `estimated_amount`。
+- **课题**：`INITIATED → ACTIVE ⇄ PAUSED → CLOSED / TERMINATED`；默认立项为 `INITIATED`，`activate=true` 直接 `ACTIVE`；同课题仅允许一条在途交接单，交接由接收人确认 + PI 审批后变更负责人。
+- **报销**：仅可关联 `APPROVED/ORDERED/ARRIVED/ACCEPTED` 状态的采购单；首次关联审批通过按 `min(报销金额, 采购未释放冻结额)` 释放冻结并标记 `freeze_released=1`，同一采购单不重复释放；发票号全局防重；已打款后仅可红字冲正。
+- **库存**：批次 `status=1` 且 `expire_date < today` 自动置为过期（`status=3`）；领用支持 `Idempotency-Key` 幂等重放；普通耗材不足时软阻断记 `PENDING_RECONCILE`，盘点核销支持 `WRITE_OFF`（仅核销差异）与 `DEDUCT_STOCK`/`SUPPLEMENT_DEDUCT`（FEFO 补扣现有批次）。
+- **仪器预约**：时间统一按 UTC 存储（业务时区 `Asia/Shanghai` 转换）；开始时间早于当前 5 分钟以上拒绝；仪器管理员本人预约自动通过；完成须先签到，签到幂等。
+- **文件**：同一目录同名文件并发上传通过 `(group_id, folder_key, file_name, is_deleted=0)` 唯一键 + 版本 CAS 合并为同一文件递增版本；软删进入回收站（文件名加 `__del{id}__` 前缀），还原时若原目录同名占用返回 409。
+- **License**：`validFrom` 未到返回 `NOT_YET_VALID` 且只读；`modules` 缺省或 `["ALL"]/["*"]` 表示全模块，否则模块写操作返回 403 `40302`；指纹损坏不 500，降级为漂移宽限期只读。
+
+### 15.5 CI / 部署 / 离线包约定
+
+- CI：后端在 MySQL 8.0 + Redis 7 上执行 Alembic `upgrade → downgrade base → upgrade` 往返与双库 pytest；前端 `pnpm typecheck` + `pnpm build`。
+- 标准档 `docker compose up -d` 仅依赖 MySQL/Redis/kkFileView/Nginx，后端带健康检查 `GET /api/v1/health`；`--profile full` 额外启用 MinIO/RabbitMQ/ES/ClamAV（启用前需配置 `MINIO_SECRET_KEY`）。
+- 离线包脚本 `deploy/scripts/export-offline-bundle.sh` 会先构建 `apps/web/dist` 与 `apps/h5/dist` 再随部署包一并打包；`backup.sh` 仅清理 `BACKUP_DIR` 下符合 `YYYYMMDD_HHMMSS` 命名的过期备份目录。
