@@ -14,6 +14,14 @@ interface RetriableConfig extends InternalAxiosRequestConfig {
   _retry?: boolean;
 }
 
+export function getApiErrorMessage(err: unknown, fallback = "操作失败，请稍后重试"): string {
+  const e = err as AxiosError<ApiResponse> | undefined;
+  const msg = e?.response?.data?.message;
+  if (typeof msg === "string" && msg.trim()) return msg;
+  if (e?.message) return e.message;
+  return fallback;
+}
+
 export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1") {
   const http: AxiosInstance = axios.create({
     baseURL,
@@ -77,6 +85,7 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
         }
 
         if (isRefreshing) {
+          originalConfig._retry = true;
           return new Promise((resolve, reject) => {
             pendingQueue.push({
               resolve: (newToken: string) => {
@@ -94,7 +103,8 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
         try {
           const resp = await axios.post<ApiResponse<{ accessToken: string; refreshToken: string }>>(
             `${baseURL}/auth/refresh`,
-            { refreshToken }
+            { refreshToken },
+            { timeout: 15000 }
           );
           const { accessToken, refreshToken: nextRefresh } = resp.data.data;
           adapter.setTokens(accessToken, nextRefresh);
@@ -122,7 +132,15 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
     const response = await http.get<Blob>(normalizedUrl, { responseType: "blob" });
     const disposition = response.headers["content-disposition"] || "";
     const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition);
-    const filename = match ? decodeURIComponent(match[1].replace(/"/g, "")) : fallbackFilename;
+    let filename = fallbackFilename;
+    if (match && match[1]) {
+      const raw = match[1].replace(/"/g, "");
+      try {
+        filename = decodeURIComponent(raw);
+      } catch {
+        filename = raw;
+      }
+    }
 
     const blobUrl = URL.createObjectURL(response.data);
     try {
@@ -133,7 +151,8 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
       link.click();
       document.body.removeChild(link);
     } finally {
-      URL.revokeObjectURL(blobUrl);
+      // Delay revocation so browsers that open the blob asynchronously can finish reading it
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
     }
   }
 

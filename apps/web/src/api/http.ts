@@ -1,4 +1,4 @@
-import { createApiClient } from '@labmanager/api'
+import { createApiClient, getApiErrorMessage } from '@labmanager/api'
 
 type LicenseListener = (reason: string) => void
 let licenseListener: LicenseListener | null = null
@@ -38,3 +38,4 @@ client.http.interceptors.response.use((resp) => {
 
 export const http = client.http
 export const downloadWithAuth = client.downloadWithAuth
+export const getErrorMessage = getApiErrorMessage

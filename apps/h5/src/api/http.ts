@@ -1,10 +1,16 @@
-import { createApiClient } from '@labmanager/api'
+import { createApiClient, getApiErrorMessage } from '@labmanager/api'
 
 type LicenseListener = (reason: string) => void
 let licenseListener: LicenseListener | null = null
+type AuthClearedListener = () => void
+let authClearedListener: AuthClearedListener | null = null
 
 export function setH5LicenseReadOnlyListener(fn: LicenseListener) {
   licenseListener = fn
+}
+
+export function setH5AuthClearedListener(fn: AuthClearedListener) {
+  authClearedListener = fn
 }
 
 const client = createApiClient({
@@ -19,6 +25,7 @@ const client = createApiClient({
   },
   clearAuth: () => {
     localStorage.clear()
+    authClearedListener?.()
   },
   onLicenseReadOnly: (reason) => {
     licenseListener?.(reason)
@@ -34,3 +41,4 @@ client.http.interceptors.response.use((resp) => {
 
 export const http = client.http
 export const downloadWithAuth = client.downloadWithAuth
+export const getErrorMessage = getApiErrorMessage

@@ -10,6 +10,7 @@ export const useSessionStore = defineStore('session', {
   state: () => ({
     accessToken: localStorage.getItem('lm_access_token') || '',
     refreshToken: localStorage.getItem('lm_refresh_token') || '',
+    userId: Number(localStorage.getItem('lm_user_id') || 0),
     realName: localStorage.getItem('lm_real_name') || '',
     superAdmin: localStorage.getItem('lm_super_admin') === 'true',
     currentGroupId: Number(localStorage.getItem('lm_current_group_id') || 0),
@@ -18,6 +19,47 @@ export const useSessionStore = defineStore('session', {
     licenseStatus: 'ACTIVE',
     licenseReason: ''
   }),
+  getters: {
+    currentMembership(state): GroupRoleItem | undefined {
+      return state.groups.find((g) => g.groupId === state.currentGroupId)
+    },
+    roleCode(): string {
+      return this.currentMembership?.roleCode || ''
+    },
+    currentGroupName(): string {
+      return this.currentMembership?.groupName || ''
+    },
+    isPI(): boolean {
+      return this.roleCode === 'PI'
+    },
+    isGroupAdmin(): boolean {
+      return this.roleCode === 'GROUP_ADMIN'
+    },
+    isFinanceAdmin(): boolean {
+      return this.roleCode === 'FINANCE_ADMIN'
+    },
+    isMember(): boolean {
+      return this.roleCode === 'MEMBER'
+    },
+    isApprover(): boolean {
+      return ['PI', 'GROUP_ADMIN', 'FINANCE_ADMIN'].includes(this.roleCode)
+    },
+    canManageBudget(): boolean {
+      return ['PI', 'FINANCE_ADMIN'].includes(this.roleCode)
+    },
+    canManageMember(): boolean {
+      return ['PI', 'GROUP_ADMIN'].includes(this.roleCode)
+    },
+    canConfigureFlow(): boolean {
+      return this.roleCode === 'PI'
+    },
+    canViewAudit(): boolean {
+      return this.roleCode === 'PI'
+    },
+    canExportArchive(): boolean {
+      return ['PI', 'GROUP_ADMIN'].includes(this.roleCode)
+    }
+  },
   actions: {
     bindLicenseInterceptor() {
       setLicenseReadOnlyListener((reason: string) => {
@@ -26,17 +68,30 @@ export const useSessionStore = defineStore('session', {
         this.licenseReason = reason
       })
     },
+    async refreshLicenseStatus() {
+      try {
+        const res: any = await http.get('/admin/license/status')
+        const d = res.data || {}
+        this.licenseStatus = d.status || 'UNLICENSED'
+        this.licenseReadOnly = Boolean(d.readOnly ?? d.read_only)
+        this.licenseReason = d.reason || ''
+      } catch {
+        // 未登录或网络异常时不阻断主流程
+      }
+    },
     async login(username: string, password: string) {
       this.bindLicenseInterceptor()
       const res: any = await http.post('/auth/login', { username, password })
       const data = res.data
       this.accessToken = data.accessToken
       this.refreshToken = data.refreshToken
+      this.userId = Number(data.user?.id || data.userId || 0)
       this.realName = data.user?.realName || data.realName || username
       this.superAdmin = Boolean(data.user?.isSuperAdmin ?? data.superAdmin)
 
       localStorage.setItem('lm_access_token', this.accessToken)
       localStorage.setItem('lm_refresh_token', this.refreshToken)
+      localStorage.setItem('lm_user_id', String(this.userId))
       localStorage.setItem('lm_real_name', this.realName)
       localStorage.setItem('lm_super_admin', String(this.superAdmin))
 
@@ -48,6 +103,7 @@ export const useSessionStore = defineStore('session', {
           await this.loadGroups()
         }
       }
+      await this.refreshLicenseStatus()
     },
     async loadGroups() {
       const res: any = await http.get('/auth/groups')
@@ -59,6 +115,17 @@ export const useSessionStore = defineStore('session', {
     switchGroup(groupId: number) {
       this.currentGroupId = groupId
       localStorage.setItem('lm_current_group_id', String(groupId))
+      void this.refreshLicenseStatus()
+    },
+    async changePassword(oldPassword: string, newPassword: string) {
+      const res: any = await http.post('/auth/change-password', { oldPassword, newPassword })
+      const data = res.data || {}
+      if (data.accessToken) {
+        this.accessToken = data.accessToken
+        this.refreshToken = data.refreshToken
+        localStorage.setItem('lm_access_token', this.accessToken)
+        localStorage.setItem('lm_refresh_token', this.refreshToken)
+      }
     },
     async logout() {
       try {
@@ -68,11 +135,13 @@ export const useSessionStore = defineStore('session', {
       } finally {
         this.accessToken = ''
         this.refreshToken = ''
+        this.userId = 0
         this.realName = ''
         this.superAdmin = false
         this.currentGroupId = 0
         this.groups = []
         this.licenseReadOnly = false
+        this.licenseStatus = 'ACTIVE'
         this.licenseReason = ''
         localStorage.clear()
       }
