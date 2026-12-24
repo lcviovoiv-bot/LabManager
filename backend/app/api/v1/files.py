@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from urllib.parse import quote
 
+import jwt
 from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
@@ -19,6 +21,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ok
 from app.core.redis_client import RedisStore, get_redis_store
+from app.models.core import SysAuditLog
 from app.services.file_service import FileService
 
 router = APIRouter(prefix="/files", tags=["Files"])
@@ -68,6 +71,14 @@ async def upload_file(
     return ok(data)
 
 
+@router.get("/recycle-bin")
+def list_recycle_bin(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.list_files(db, ctx.group_id, is_deleted=True))
+
+
 @router.get("")
 def list_files(
     folderId: int | None = None,
@@ -112,6 +123,39 @@ def get_watermark_svg(
     return Response(content=svg.encode("utf-8"), media_type="image/svg+xml")
 
 
+def _resolve_download_context(
+    file_id: int,
+    request: Request,
+    token: str | None,
+    credentials: HTTPAuthorizationCredentials | None,
+    x_group_id: str | None,
+    db: Session,
+    settings: Settings,
+    redis_store: RedisStore,
+) -> tuple[int, int]:
+    """Return (group_id, operator_user_id) for token or Bearer authenticated download."""
+    if token:
+        group_id = FileService.verify_preview_token(token, file_id)
+        try:
+            payload = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
+            operator_id = int(payload.get("uid") or 0)
+        except Exception:
+            operator_id = 0
+        return group_id, operator_id
+    user = get_current_user(credentials=credentials, settings=settings, db=db, redis_store=redis_store)
+    ctx = get_tenant_context(request=request, x_group_id=x_group_id, user=user, db=db)
+    return ctx.group_id, ctx.user.user_id
+
+
+def _file_response(raw: bytes, filename: str, mime_type: str | None) -> Response:
+    encoded_name = quote(filename)
+    return Response(
+        content=raw,
+        media_type=mime_type or "application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+    )
+
+
 @router.get("/{file_id}/download")
 def download_file(
     file_id: int,
@@ -123,17 +167,97 @@ def download_file(
     settings: Settings = Depends(get_settings),
     redis_store: RedisStore = Depends(get_redis_store),
 ):
-    if token:
-        group_id = FileService.verify_preview_token(token, file_id)
-    else:
-        user = get_current_user(credentials=credentials, settings=settings, db=db, redis_store=redis_store)
-        ctx = get_tenant_context(request=request, x_group_id=x_group_id, user=user, db=db)
-        group_id = ctx.group_id
-
-    fobj, raw = FileService.get_file_bytes(db, group_id, file_id)
-    encoded_name = quote(fobj.file_name)
-    return Response(
-        content=raw,
-        media_type=fobj.mime_type or "application/octet-stream",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+    group_id, operator_id = _resolve_download_context(
+        file_id, request, token, credentials, x_group_id, db, settings, redis_store
     )
+    fobj, ver, raw = FileService.get_version_bytes(db, group_id, file_id)
+    db.add(
+        SysAuditLog(
+            group_id=group_id,
+            operator_id=operator_id,
+            action="FILE_DOWNLOAD",
+            resource_type="FILE_OBJECT",
+            resource_id=str(file_id),
+            detail=json.dumps(
+                {"fileName": fobj.file_name, "versionNo": ver.version_no, "viaToken": bool(token)},
+                ensure_ascii=False,
+            ),
+        )
+    )
+    db.commit()
+    return _file_response(raw, fobj.file_name, fobj.mime_type)
+
+
+@router.get("/{file_id}/versions")
+def list_file_versions(
+    file_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.list_versions(db, ctx.group_id, file_id))
+
+
+@router.get("/{file_id}/versions/{version_no}/download")
+def download_file_version(
+    file_id: int,
+    version_no: int,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    x_group_id: str | None = Header(default=None, alias="X-Group-Id"),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    redis_store: RedisStore = Depends(get_redis_store),
+):
+    group_id, operator_id = _resolve_download_context(
+        file_id, request, None, credentials, x_group_id, db, settings, redis_store
+    )
+    fobj, ver, raw = FileService.get_version_bytes(db, group_id, file_id, version_no=version_no)
+    db.add(
+        SysAuditLog(
+            group_id=group_id,
+            operator_id=operator_id,
+            action="FILE_DOWNLOAD",
+            resource_type="FILE_OBJECT",
+            resource_id=str(file_id),
+            detail=json.dumps({"fileName": fobj.file_name, "versionNo": ver.version_no}, ensure_ascii=False),
+        )
+    )
+    db.commit()
+    return _file_response(raw, fobj.file_name, fobj.mime_type)
+
+
+@router.post("/{file_id}/versions/{version_no}/restore", dependencies=[Depends(require_writable_license)])
+def restore_file_version(
+    file_id: int,
+    version_no: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.restore_version(db, ctx.group_id, file_id, version_no, ctx.user.user_id))
+
+
+@router.post("/{file_id}/delete", dependencies=[Depends(require_writable_license)])
+def soft_delete_file_post(
+    file_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.soft_delete_file(db, ctx.group_id, file_id, ctx.user.user_id, ctx.role_code))
+
+
+@router.delete("/{file_id}", dependencies=[Depends(require_writable_license)])
+def soft_delete_file_delete(
+    file_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.soft_delete_file(db, ctx.group_id, file_id, ctx.user.user_id, ctx.role_code))
+
+
+@router.post("/{file_id}/restore", dependencies=[Depends(require_writable_license)])
+def restore_deleted_file(
+    file_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(FileService.restore_deleted_file(db, ctx.group_id, file_id, ctx.user.user_id, ctx.role_code))

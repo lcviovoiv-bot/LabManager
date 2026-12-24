@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable
 
@@ -76,6 +77,7 @@ class BudgetService:
                     frozen_amount=new_frozen,
                     used_amount=new_used,
                     version=expected_version + 1,
+                    updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
                 )
             )
             res = db.execute(stmt)

@@ -31,7 +31,7 @@ class OffboardService:
             select(func.count(Reimbursement.id)).where(
                 Reimbursement.group_id == group_id,
                 Reimbursement.applicant_id == member_user_id,
-                Reimbursement.status == "PENDING",
+                Reimbursement.status.in_(("PENDING", "APPROVED")),
             )
         ).scalar_one()
 
@@ -51,13 +51,13 @@ class OffboardService:
             )
         ).scalar_one()
 
+        # PENDING_RECONCILE shortages originate from soft-block normal consumables (hazard_level < 2),
+        # so filtering by hazard_level >= 2 previously hid every real discrepancy. Query all pending shortages.
         pending_hazardous = db.execute(
             select(func.count(StockUsage.id))
-            .join(Material, Material.id == StockUsage.material_id)
             .where(
                 StockUsage.group_id == group_id,
                 StockUsage.operator_id == member_user_id,
-                Material.hazard_level >= 2,
                 StockUsage.usage_status == "PENDING_RECONCILE",
             )
         ).scalar_one()
@@ -83,7 +83,7 @@ class OffboardService:
             },
             {
                 "key": "pendingHazardous",
-                "label": "危化品领用核销清零",
+                "label": "库存领用差异盘点核销清零",
                 "blockingCount": int(pending_hazardous),
                 "passed": pending_hazardous == 0,
             },

@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -26,10 +26,11 @@ class CreateProjectRequest(BaseModel):
     sourceType: str = Field(default="VERTICAL")
     ownerId: int | None = None
     objective: str | None = None
+    activate: bool = False
 
 
 class UpdateProjectStatusRequest(BaseModel):
-    status: str
+    status: str = Field(min_length=1, max_length=24)
 
 
 class LockExperimentDataRequest(BaseModel):
@@ -51,6 +52,11 @@ class SubmitProgressReportRequest(BaseModel):
     usages: list[UsageItem] = Field(default_factory=list)
 
 
+class ReviewProgressReportRequest(BaseModel):
+    mentorComment: str = Field(default="", max_length=2000)
+    score: Decimal | None = Field(default=None, ge=0, le=100)
+
+
 class CreateHandoverRequest(BaseModel):
     toUserId: int
     checklist: dict[str, Any] | None = None
@@ -70,6 +76,8 @@ def create_project(
         name=req.name,
         source_type=req.sourceType,
         objective=req.objective,
+        activate=req.activate,
+        actor_id=ctx.user.user_id,
     )
     return ok(data)
 
@@ -89,7 +97,7 @@ def update_project_status(
     ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
     db: Session = Depends(get_db),
 ):
-    return ok(ProjectService.transition_status(db, ctx.group_id, project_id, req.status))
+    return ok(ProjectService.transition_status(db, ctx.group_id, project_id, req.status, actor_id=ctx.user.user_id))
 
 
 @router.post("/projects/{project_id}/experiment-data", dependencies=[Depends(require_writable_license)])
@@ -112,6 +120,15 @@ def lock_experiment_data(
     )
 
 
+@router.get("/projects/{project_id}/experiment-data")
+def list_experiment_data(
+    project_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(ProjectService.list_experiment_data(db, ctx.group_id, project_id))
+
+
 @router.post("/progress-reports", dependencies=[Depends(require_writable_license)])
 def submit_progress_report(
     req: SubmitProgressReportRequest,
@@ -128,6 +145,32 @@ def submit_progress_report(
         usages=[{"materialId": u.materialId, "quantity": u.quantity} for u in req.usages],
     )
     return ok(data)
+
+
+@router.get("/progress-reports")
+def list_progress_reports(
+    projectId: int | None = None,
+    mineOnly: bool = Query(default=False),
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    author_id = ctx.user.user_id if mineOnly else None
+    return ok(ProjectService.list_progress_reports(db, ctx.group_id, project_id=projectId, author_id=author_id))
+
+
+@router.post("/progress-reports/{report_id}/review", dependencies=[Depends(require_writable_license)])
+def review_progress_report(
+    report_id: int,
+    req: ReviewProgressReportRequest,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        ProjectService.review_progress_report(
+            db, ctx.group_id, report_id, ctx.user.user_id, req.mentorComment, req.score
+        ),
+        message="批注已保存",
+    )
 
 
 @router.post("/projects/{project_id}/handover", dependencies=[Depends(require_writable_license)])
@@ -149,6 +192,15 @@ def create_handover(
     return ok(data)
 
 
+@router.get("/project-handovers")
+def list_handovers(
+    projectId: int | None = None,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(ProjectService.list_handovers(db, ctx.group_id, project_id=projectId))
+
+
 @router.post("/project-handovers/{handover_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_handover(
     handover_id: int,
@@ -156,3 +208,15 @@ def approve_handover(
     db: Session = Depends(get_db),
 ):
     return ok(ProjectService.approve_handover(db, ctx.group_id, handover_id, ctx.user.user_id))
+
+
+@router.post("/project-handovers/{handover_id}/cancel", dependencies=[Depends(require_writable_license)])
+def cancel_handover(
+    handover_id: int,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        ProjectService.cancel_handover(db, ctx.group_id, handover_id, ctx.user.user_id, ctx.role_code),
+        message="交接单已撤销",
+    )

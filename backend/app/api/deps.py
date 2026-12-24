@@ -12,6 +12,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import AppError
 from app.core.redis_client import RedisStore, get_redis_store
+from app.core.seed import _ROLE_CODE_TO_ID, _ROLE_PERMISSIONS, _PERMISSIONS
 from app.core.security import decode_token
 from app.models.core import SysGroup, SysGroupMember, SysRole, SysUser
 from app.services.license_service import LicenseService
@@ -150,6 +151,78 @@ def require_roles(*allowed_roles: str) -> Callable[..., TenantContext]:
     return _checker
 
 
+def require_permission(*perm_codes: str) -> Callable[..., TenantContext]:
+    """Enforce sys_permission / sys_role_permission matrix for the caller's current group role.
+
+    Combines with require_roles or works standalone: verifies at least one of `perm_codes` is granted to
+    the caller's role in the database permission matrix. If `sys_permission` table is empty (unseeded DB),
+    falls back to the canonical static matrix _ROLE_PERMISSIONS so bootstrapping is never deadlocked.
+    """
+    from sqlalchemy import text
+
+    required_ids = set()
+    for pc in perm_codes:
+        for pid, pcode, _pn, _m in _PERMISSIONS:
+            if pcode == pc:
+                required_ids.add(pid)
+
+    def _checker(
+        ctx: TenantContext = Depends(get_tenant_context),
+        db: Session = Depends(get_db),
+    ) -> TenantContext:
+        if not required_ids:
+            raise AppError(500, 50001, f"未知权限标识配置: {perm_codes}")
+
+        total_perms = int(db.execute(text("SELECT COUNT(*) FROM sys_permission")).scalar_one() or 0)
+        if total_perms == 0:
+            role_id = _ROLE_CODE_TO_ID.get(ctx.role_code)
+            allowed_static = set(_ROLE_PERMISSIONS.get(role_id, [])) if role_id else set()
+            if not (required_ids & allowed_static):
+                raise AppError(403, 40301, f"权限不足：角色 {ctx.role_code} 缺少 {', '.join(perm_codes)} 权限")
+            return ctx
+
+        rows = db.execute(
+            text(
+                "SELECT p.perm_code FROM sys_role_permission rp "
+                "JOIN sys_role r ON r.id = rp.role_id "
+                "JOIN sys_permission p ON p.id = rp.permission_id "
+                "WHERE r.role_code = :rcode"
+            ),
+            {"rcode": ctx.role_code},
+        ).fetchall()
+        granted_codes = {r[0] for r in rows}
+        if not any(pc in granted_codes for pc in perm_codes):
+            raise AppError(
+                403,
+                40301,
+                f"权限矩阵拦截：角色 {ctx.role_code} 未授予 {', '.join(perm_codes)} 权限",
+            )
+        return ctx
+
+    return _checker
+
+
+# Module mapping for License `modules` scope enforcement on write requests (M1..M12 per doc §4)
+_WRITE_MODULE_PREFIXES: list[tuple[str, str]] = [
+    ("/api/v1/files", "M2"),
+    ("/api/v1/projects", "M4"),
+    ("/api/v1/progress-reports", "M4"),
+    ("/api/v1/project-handovers", "M4"),
+    ("/api/v1/funds", "M5"),
+    ("/api/v1/budget-items", "M5"),
+    ("/api/v1/reimbursements", "M5"),
+    ("/api/v1/purchases", "M6"),
+    ("/api/v1/instruments", "M7"),
+    ("/api/v1/reservations", "M7"),
+    ("/api/v1/materials", "M8"),
+    ("/api/v1/stock-batches", "M8"),
+    ("/api/v1/stock-usages", "M8"),
+    ("/api/v1/achievements", "M9"),
+    ("/api/v1/notices", "M10"),
+    ("/api/v1/groups", "M3"),
+]
+
+
 def require_writable_license(
     request: Request,
     _user: AuthUser = Depends(get_current_user),
@@ -167,3 +240,17 @@ def require_writable_license(
             state.reason,
             data={"licenseStatus": state.status, "readOnly": True},
         )
+
+    # Enforce License module scope when license explicitly restricts modules (["ALL"] or missing = all allowed)
+    path = request.url.path or ""
+    for prefix, module_code in _WRITE_MODULE_PREFIXES:
+        if path.startswith(prefix):
+            allowed_modules = lic_service.allowed_modules(db)
+            if allowed_modules and "ALL" not in allowed_modules and "*" not in allowed_modules:
+                if module_code not in allowed_modules:
+                    raise AppError(
+                        403,
+                        40302,
+                        f"当前离线 License 未授权模块 {module_code}（已授权模块：{', '.join(allowed_modules)}）",
+                    )
+            break

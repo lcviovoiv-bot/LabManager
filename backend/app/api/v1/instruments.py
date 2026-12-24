@@ -66,6 +66,20 @@ def list_instruments(
     return ok(InstrumentService.list_visible_instruments(db, ctx.group_id))
 
 
+class UpdateInstrumentStatusRequest(BaseModel):
+    status: str = Field(min_length=1, max_length=24)
+
+
+@router.post("/instruments/{instrument_id}/status", dependencies=[Depends(require_writable_license)])
+def update_instrument_status(
+    instrument_id: int,
+    req: UpdateInstrumentStatusRequest,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return ok(InstrumentService.update_instrument_status(db, ctx.group_id, instrument_id, req.status))
+
+
 @router.post("/reservations", dependencies=[Depends(require_writable_license)])
 def create_reservation(
     req: CreateReservationRequest,

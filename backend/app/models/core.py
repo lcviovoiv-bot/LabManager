@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Integer, SmallInteger, String, Text, func
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Integer, SmallInteger, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -110,4 +110,71 @@ class Notice(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     publisher_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     is_pinned: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+
+class SysPermission(Base):
+    __tablename__ = "sys_permission"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    perm_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    perm_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    module: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SysRolePermission(Base):
+    __tablename__ = "sys_role_permission"
+
+    role_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("sys_role.id"), primary_key=True)
+    permission_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("sys_permission.id"), primary_key=True)
+
+
+class ApprovalFlow(Base):
+    __tablename__ = "approval_flow"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    biz_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    flow_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    nodes_json: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
+
+
+class ApprovalInstance(Base):
+    __tablename__ = "approval_instance"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    biz_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    biz_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    applicant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ApprovalTask(Base):
+    __tablename__ = "approval_task"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instance_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("approval_instance.id"), nullable=False)
+    step_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    approver_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    is_delegated: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
+    comment: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class LeaveRequest(Base):
+    __tablename__ = "leave_request"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    applicant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    leave_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    start_time: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    end_time: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)

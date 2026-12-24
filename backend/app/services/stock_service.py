@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppError
 from app.models.core import SysAuditLog, SysGroupMember, SysRole, SysUser
-from app.models.lab import Material, Notification, StockBatch, StockUsage
+from app.models.lab import Material, Notification, StockBatch, StockIdempotency, StockUsage
 from app.services.budget_service import q2
 from app.utils.cas_validator import is_valid_cas
 from app.utils.label_generator import render_batch_label_svg
@@ -126,6 +126,13 @@ class StockService:
         if qty <= Decimal("0.00"):
             raise AppError(400, 40001, "入库数量必须大于 0")
 
+        today = date.today()
+        actual_in_date = in_date or today
+        if in_date is not None and in_date > expire_date:
+            raise AppError(400, 40001, "入库日期不能晚于有效期截止日")
+        # Expired batches are registered (historical record) but immediately marked status=3 (已过期), never usable by FEFO
+        initial_status = 3 if expire_date < today else 1
+
         code = (
             batch_code.strip()
             if batch_code and batch_code.strip()
@@ -138,9 +145,9 @@ class StockService:
             initial_qty=qty,
             remaining_qty=qty,
             location=location.strip() if location else None,
-            in_date=in_date or date.today(),
+            in_date=actual_in_date,
             expire_date=expire_date,
-            status=1,
+            status=initial_status,
         )
         db.add(batch)
         try:
@@ -156,9 +163,131 @@ class StockService:
             "initialQty": float(q2(batch.initial_qty)),
             "remainingQty": float(q2(batch.remaining_qty)),
             "location": batch.location,
+            "inDate": batch.in_date.isoformat(),
             "expireDate": batch.expire_date.isoformat(),
+            "isExpired": batch.expire_date < today,
             "status": batch.status,
         }
+
+    @staticmethod
+    def list_batches(
+        db: Session,
+        group_id: int,
+        material_id: int | None = None,
+        only_available: bool = False,
+    ) -> list[dict[str, Any]]:
+        today = date.today()
+        # Lazily mark newly expired batches as status=3 so reports and lists agree
+        expired_update = (
+            update(StockBatch)
+            .where(
+                StockBatch.group_id == group_id,
+                StockBatch.status == 1,
+                StockBatch.expire_date < today,
+            )
+            .values(status=3)
+        )
+        if expired_update is not None:
+            db.execute(expired_update)
+            db.commit()
+
+        stmt = (
+            select(StockBatch, Material)
+            .join(Material, Material.id == StockBatch.material_id)
+            .where(StockBatch.group_id == group_id)
+        )
+        if material_id is not None:
+            stmt = stmt.where(StockBatch.material_id == material_id)
+        if only_available:
+            stmt = stmt.where(StockBatch.status == 1, StockBatch.expire_date >= today)
+        rows = db.execute(stmt.order_by(StockBatch.expire_date.asc(), StockBatch.id.asc())).all()
+        return [
+            {
+                "id": b.id,
+                "materialId": b.material_id,
+                "materialName": m.name,
+                "baseUnit": m.base_unit,
+                "casNo": m.cas_no,
+                "hazardLevel": m.hazard_level,
+                "batchCode": b.batch_code,
+                "initialQty": float(q2(b.initial_qty)),
+                "remainingQty": float(q2(b.remaining_qty)),
+                "location": b.location,
+                "inDate": b.in_date.isoformat(),
+                "expireDate": b.expire_date.isoformat(),
+                "isExpired": b.expire_date < today,
+                "status": b.status,
+            }
+            for b, m in rows
+        ]
+
+    @classmethod
+    def claim_with_idempotency(
+        cls,
+        db: Session,
+        group_id: int,
+        material_id: int,
+        quantity: Decimal,
+        operator_id: int,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        key_raw = (idempotency_key or "").strip()
+        if not key_raw:
+            data = cls.deduct_fefo(
+                db=db,
+                group_id=group_id,
+                material_id=material_id,
+                quantity=quantity,
+                source="DIRECT_CLAIM",
+                operator_id=operator_id,
+            )
+            db.commit()
+            return data
+
+        key = key_raw[:64] if len(key_raw) <= 64 else __import__("hashlib").sha256(key_raw.encode()).hexdigest()
+        cached = db.execute(
+            select(StockIdempotency).where(
+                StockIdempotency.group_id == group_id,
+                StockIdempotency.idempotency_key == key,
+            )
+        ).scalar_one_or_none()
+        if cached is not None:
+            data = json.loads(cached.result_json)
+            data["idempotentReplay"] = True
+            return data
+
+        data = cls.deduct_fefo(
+            db=db,
+            group_id=group_id,
+            material_id=material_id,
+            quantity=quantity,
+            source="DIRECT_CLAIM",
+            operator_id=operator_id,
+        )
+        db.add(
+            StockIdempotency(
+                group_id=group_id,
+                idempotency_key=key,
+                result_json=json.dumps(data, ensure_ascii=False),
+            )
+        )
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent request with the same key won the unique index; roll back our duplicate deduction
+            db.rollback()
+            winner = db.execute(
+                select(StockIdempotency).where(
+                    StockIdempotency.group_id == group_id,
+                    StockIdempotency.idempotency_key == key,
+                )
+            ).scalar_one_or_none()
+            if winner is not None:
+                cached_data = json.loads(winner.result_json)
+                cached_data["idempotentReplay"] = True
+                return cached_data
+            raise AppError(409, 40901, "重复领用请求已拦截，请稍后重试")
+        return data
 
     @staticmethod
     def render_label_svg(db: Session, group_id: int, batch_id: int) -> str:
@@ -384,6 +513,8 @@ class StockService:
         usage_id: int,
         operator_id: int,
         remark: str = "",
+        adjust_stock: bool = False,
+        mode: str | None = None,
     ) -> dict[str, Any]:
         usage = db.execute(
             select(StockUsage).where(
@@ -396,7 +527,52 @@ class StockService:
         if usage.usage_status != "PENDING_RECONCILE":
             raise AppError(409, 40901, f"当前记录状态为 {usage.usage_status}，无需重复核销")
 
-        usage.usage_status = "RECONCILED"
+        do_deduct = adjust_stock or (mode or "").strip().upper() in ("DEDUCT_STOCK", "SUPPLEMENT_DEDUCT")
+        claimed_qty = Decimal("0.00")
+        if do_deduct:
+            # Replenish book stock by deducting from remaining non-expired batches of this material;
+            # only deduct what is actually available (rest remains accounted via write-off audit).
+            today = date.today()
+            batches = db.execute(
+                select(StockBatch)
+                .where(
+                    StockBatch.group_id == group_id,
+                    StockBatch.material_id == usage.material_id,
+                    StockBatch.status == 1,
+                    StockBatch.remaining_qty > Decimal("0.00"),
+                    StockBatch.expire_date >= today,
+                )
+                .order_by(StockBatch.expire_date.asc(), StockBatch.id.asc())
+                .with_for_update()
+            ).scalars().all()
+            need = q2(usage.quantity)
+            for b in batches:
+                if need <= Decimal("0.00"):
+                    break
+                take = min(q2(b.remaining_qty), need)
+                res = db.execute(
+                    update(StockBatch)
+                    .where(StockBatch.id == b.id, StockBatch.remaining_qty >= take)
+                    .values(
+                        remaining_qty=StockBatch.remaining_qty - take,
+                        status=case((StockBatch.remaining_qty - take <= Decimal("0.00"), 2), else_=1),
+                    )
+                )
+                if res.rowcount == 1:
+                    need = q2(need - take)
+                    claimed_qty = q2(claimed_qty + take)
+
+        resolved_mode = "DEDUCT_STOCK" if do_deduct else "WRITE_OFF"
+        # CAS claim the usage row so two concurrent reconciles cannot both succeed
+        claim_res = db.execute(
+            update(StockUsage)
+            .where(StockUsage.id == usage.id, StockUsage.usage_status == "PENDING_RECONCILE")
+            .values(usage_status="RECONCILED")
+        )
+        if claim_res.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "该差异记录已被其他管理员核销")
+
         db.add(
             SysAuditLog(
                 group_id=group_id,
@@ -408,6 +584,8 @@ class StockService:
                     {
                         "materialId": usage.material_id,
                         "shortageQty": float(q2(usage.quantity)),
+                        "mode": resolved_mode,
+                        "supplementDeductedQty": float(claimed_qty),
                         "remark": remark.strip(),
                     },
                     ensure_ascii=False,
@@ -421,4 +599,6 @@ class StockService:
             "materialId": usage.material_id,
             "status": usage.usage_status,
             "shortageQty": float(q2(usage.quantity)),
+            "mode": resolved_mode,
+            "supplementDeductedQty": float(claimed_qty),
         }

@@ -73,7 +73,26 @@ class LicenseService:
         p = Path(self.settings.HOST_FINGERPRINT_PATH)
         if not p.exists():
             return {"dmiUuidHash": "", "nicMacHash": "", "diskUuidHash": ""}
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("fingerprint root is not an object")
+            return data
+        except Exception:
+            # Corrupted fingerprint file must never crash evaluation with HTTP 500; treat as 0-match drift
+            return {"dmiUuidHash": "", "nicMacHash": "", "diskUuidHash": ""}
+
+    def allowed_modules(self, db: Session) -> list[str]:
+        lic = db.execute(select(SysLicense).order_by(SysLicense.id.desc())).scalars().first()
+        if lic is None or not lic.modules:
+            return ["ALL"]
+        try:
+            mods = json.loads(lic.modules)
+            if isinstance(mods, list) and mods:
+                return [str(m).strip().upper() for m in mods if str(m).strip()]
+        except Exception:
+            pass
+        return ["ALL"]
 
     def _heartbeat_path(self) -> Path:
         return Path(self.settings.LICENSE_STORAGE_DIR) / "heartbeat.json"
@@ -172,7 +191,10 @@ class LicenseService:
         expire_raw = payload.get("expireAt")
         if not expire_raw:
             raise AppError(400, 40001, "License 缺少 expireAt 字段")
-        expire_dt = datetime.fromisoformat(str(expire_raw).replace("Z", "+00:00"))
+        try:
+            expire_dt = datetime.fromisoformat(str(expire_raw).replace("Z", "+00:00"))
+        except (ValueError, TypeError) as exc:
+            raise AppError(400, 40001, f"License expireAt 日期格式非法：{expire_raw}") from exc
         if expire_dt.tzinfo is None:
             expire_dt = expire_dt.replace(tzinfo=timezone.utc)
 
@@ -195,11 +217,24 @@ class LicenseService:
 
         effective_last_run = max(now, high_water) if high_water is not None else now
         valid_from_raw = payload.get("validFrom")
-        valid_from_date = (
-            datetime.fromisoformat(str(valid_from_raw)[:10]).date()
-            if valid_from_raw
-            else now.date()
-        )
+        try:
+            valid_from_date = (
+                datetime.fromisoformat(str(valid_from_raw)[:10]).date()
+                if valid_from_raw
+                else now.date()
+            )
+        except (ValueError, TypeError) as exc:
+            raise AppError(400, 40001, f"License validFrom 日期格式非法：{valid_from_raw}") from exc
+        if valid_from_date > expire_dt.date():
+            raise AppError(400, 40001, "License 生效日期 validFrom 不能晚于到期日期 expireAt")
+
+        try:
+            max_groups = int(payload.get("maxGroups") or 1)
+            max_users = int(payload.get("maxUsers") or 50)
+        except (ValueError, TypeError) as exc:
+            raise AppError(400, 40001, "License maxGroups / maxUsers 必须是正整数") from exc
+        if max_groups < 1 or max_users < 1:
+            raise AppError(400, 40001, "License maxGroups / maxUsers 必须大于等于 1")
 
         payload_str = json.dumps(payload, ensure_ascii=False)
         fp_str = json.dumps(expected_fp, ensure_ascii=False)
@@ -211,8 +246,8 @@ class LicenseService:
                 license_payload=payload_str,
                 signature=signature,
                 machine_factors=fp_str,
-                max_groups=int(payload.get("maxGroups") or 1),
-                max_users=int(payload.get("maxUsers") or 50),
+                max_groups=max_groups,
+                max_users=max_users,
                 modules=modules_str,
                 valid_from=valid_from_date,
                 valid_until=expire_dt.date(),
@@ -338,6 +373,21 @@ class LicenseService:
         elif lic.grace_started_at is not None:
             lic.grace_started_at = None
             db.commit()
+
+        if lic.valid_from is not None and now.date() < lic.valid_from:
+            state = LicenseState(
+                status="NOT_YET_VALID",
+                read_only=True,
+                reason=f"授权尚未到生效日期（生效日 {lic.valid_from.isoformat()}），暂处于只读保护模式",
+                license_id=lic_id,
+                institution_name=lic.instance_name,
+                expire_at=expire_dt.isoformat(),
+                max_groups=lic.max_groups,
+                max_users=lic.max_users,
+                days_remaining=days_remaining,
+            )
+            self._set_cache(state, now_mono)
+            return state
 
         grace_end = expire_dt + timedelta(days=self.settings.LICENSE_GRACE_DAYS)
 

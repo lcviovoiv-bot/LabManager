@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select, update
@@ -12,6 +12,7 @@ from app.core.exceptions import AppError
 from app.models.core import SysGroupMember, SysUser
 from app.models.ext import Instrument
 from app.models.lab import Reservation
+from app.utils.time_util import iso_utc, now_naive_utc, to_naive_utc
 
 _LOCK_GUARD = threading.Lock()
 _INSTRUMENT_LOCKS: dict[int, threading.Lock] = {}
@@ -26,10 +27,7 @@ def _get_instrument_lock(instrument_id: int) -> threading.Lock:
         return lock
 
 
-def _to_naive_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+_to_naive_utc = to_naive_utc
 
 
 def _serialize_instrument(inst: Instrument) -> dict[str, Any]:
@@ -56,10 +54,10 @@ def _serialize_reservation(r: Reservation, instrument_name: str = "", user_name:
         "instrumentName": instrument_name,
         "userId": r.user_id,
         "userName": user_name,
-        "startTime": r.start_time.isoformat(),
-        "endTime": r.end_time.isoformat(),
+        "startTime": iso_utc(r.start_time),
+        "endTime": iso_utc(r.end_time),
         "status": r.status,
-        "checkedInAt": r.checked_in_at.isoformat() if r.checked_in_at else None,
+        "checkedInAt": iso_utc(r.checked_in_at),
         "note": r.note,
     }
 
@@ -145,6 +143,8 @@ class InstrumentService:
         et = _to_naive_utc(end_time)
         if et <= st:
             raise AppError(400, 40001, "预约结束时间必须晚于开始时间")
+        if st < now_naive_utc() - timedelta(minutes=5):
+            raise AppError(400, 40001, "预约开始时间不可早于当前时间")
 
         lock = _get_instrument_lock(instrument_id)
         with lock:
@@ -177,7 +177,8 @@ class InstrumentService:
             if conflict is not None:
                 raise AppError(409, 40902, "该仪器在所选时间段已被预约，请更换时段")
 
-            initial_status = "PENDING" if inst.need_approval == 1 else "CONFIRMED"
+            # Instrument manager booking their own instrument auto-confirms to avoid self-approval deadlock
+            initial_status = "PENDING" if (inst.need_approval == 1 and inst.manager_id != user_id) else "CONFIRMED"
             resv = Reservation(
                 group_id=group_id,
                 instrument_id=instrument_id,
@@ -248,10 +249,49 @@ class InstrumentService:
             raise AppError(403, 40301, "仅预约人本人可执行上机签到")
         if resv.status != "CONFIRMED":
             raise AppError(409, 40901, f"当前状态 {resv.status} 不可签到")
-        resv.checked_in_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        # Idempotent check-in: never overwrite the first check-in timestamp
+        if resv.checked_in_at is not None:
+            return _serialize_reservation(resv)
+        now = now_naive_utc()
+        if now > resv.end_time + timedelta(hours=2):
+            raise AppError(409, 40901, "预约时段已结束超过 2 小时，无法补签到")
+        claim = db.execute(
+            update(Reservation)
+            .where(
+                Reservation.id == resv_id,
+                Reservation.status == "CONFIRMED",
+                Reservation.checked_in_at.is_(None),
+            )
+            .values(checked_in_at=now)
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            db.refresh(resv)
+            return _serialize_reservation(resv)
         db.commit()
+        db.expire(resv)
         db.refresh(resv)
         return _serialize_reservation(resv)
+
+    @staticmethod
+    def update_instrument_status(
+        db: Session,
+        group_id: int,
+        instrument_id: int,
+        status: str,
+    ) -> dict[str, Any]:
+        normalized = status.strip().upper()
+        if normalized not in ("AVAILABLE", "MAINTENANCE", "DISABLED"):
+            raise AppError(400, 40001, "仪器状态仅支持 AVAILABLE / MAINTENANCE / DISABLED")
+        inst = db.execute(
+            select(Instrument).where(Instrument.id == instrument_id, Instrument.group_id == group_id)
+        ).scalar_one_or_none()
+        if inst is None:
+            raise AppError(404, 40401, "仪器不存在或不属于当前课题组")
+        inst.status = normalized
+        db.commit()
+        db.refresh(inst)
+        return _serialize_instrument(inst)
 
     @staticmethod
     def complete_or_cancel(
@@ -275,6 +315,8 @@ class InstrumentService:
         if not (is_owner or is_inst_admin):
             raise AppError(403, 40301, "无权操作他人仪器预约")
 
+        if target_status == "COMPLETED" and resv.checked_in_at is None:
+            raise AppError(409, 40901, "请先完成上机签到后再结束使用")
         allowed_from = ("CONFIRMED",) if target_status == "COMPLETED" else ("PENDING", "CONFIRMED")
         claim = db.execute(
             update(Reservation)

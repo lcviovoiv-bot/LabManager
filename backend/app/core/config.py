@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     # Upload / OCR limits (20MB)
     MAX_UPLOAD_MB: int = 20
 
+    # Business timezone for interpreting naive local datetime strings (e.g. Asia/Shanghai = UTC+8)
+    BUSINESS_TIMEZONE: str = "Asia/Shanghai"
+    # Failed login rate-limit (per username+IP per 5-minute window)
+    LOGIN_RATE_LIMIT_ATTEMPTS: int = 20
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
+
     # Offline License paths & keys (read-only verification key separated from writable heartbeat dir)
     HOST_FINGERPRINT_PATH: str = "/run/labmanager/host-fingerprint.json"
     LICENSE_STORAGE_DIR: str = "/var/lib/labmanager/license"

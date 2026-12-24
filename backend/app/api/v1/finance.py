@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -13,14 +14,17 @@ from sqlalchemy.orm import Session
 from app.api.deps import (
     TenantContext,
     get_tenant_context,
+    require_permission,
     require_roles,
     require_writable_license,
 )
 from app.core.database import get_db
 from app.core.exceptions import AppError, ok
-from app.models.finance import BudgetItem, Fund, PurchaseQuote, PurchaseRequest
+from app.models.core import SysAuditLog
+from app.models.finance import BudgetItem, Fund, PurchaseRequest
 from app.services.budget_service import BudgetService
 from app.services.finance_service import FinanceService
+from app.services.purchase_service import PurchaseService, serialize_purchase
 
 router = APIRouter(tags=["Finance"])
 
@@ -45,6 +49,16 @@ class FreezeBudgetRequest(BaseModel):
     refType: str = Field(default="PURCHASE")
     refId: int = Field(default=1)
     remark: str = Field(default="采购预算冻结")
+
+
+class ApproveActionBody(BaseModel):
+    reason: str = Field(default="")
+
+
+class PurchaseStatusBody(BaseModel):
+    status: str = Field(min_length=1, max_length=24)
+    actualAmount: Decimal | None = Field(default=None, gt=0)
+    reason: str = Field(default="")
 
 
 class SubmitReimbursementRequest(BaseModel):
@@ -74,7 +88,7 @@ class ReconcileMatchRequest(BaseModel):
 @router.post("/funds", dependencies=[Depends(require_writable_license)])
 def create_fund(
     req: CreateFundRequest,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN")),
+    ctx: TenantContext = Depends(require_permission("budget:manage")),
     db: Session = Depends(get_db),
 ):
     fund = FinanceService.create_fund(
@@ -140,49 +154,19 @@ def create_purchase(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    b_item = db.execute(
-        select(BudgetItem).where(BudgetItem.id == req.budgetItemId, BudgetItem.group_id == ctx.group_id)
-    ).scalar_one_or_none()
-    if b_item is None:
-        raise AppError(404, 40401, "目标预算科目不存在或不属于当前课题组")
-    if req.estimatedAmount >= Decimal("5000") and len(req.quotes) < 3:
-        raise AppError(400, 40002, "单笔采购金额 >= 5000 元时，必须提供至少 3 家供应商比价单")
-
-    pr = PurchaseRequest(
+    data = PurchaseService.create_purchase(
+        db=db,
         group_id=ctx.group_id,
-        project_id=req.projectId,
-        budget_item_id=req.budgetItemId,
         applicant_id=ctx.user.user_id,
+        budget_item_id=req.budgetItemId,
+        project_id=req.projectId,
         purchase_type=req.purchaseType,
         estimated_amount=req.estimatedAmount,
-        supplier_name=req.supplierName or (req.quotes[0].supplierName if req.quotes else None),
-        status="PENDING",
+        supplier_name=req.supplierName,
+        quotes=[{"supplierName": q.supplierName, "quoteAmount": q.quoteAmount, "isSelected": q.isSelected} for q in req.quotes],
     )
-    db.add(pr)
-    db.flush()
-    for q in req.quotes:
-        db.add(
-            PurchaseQuote(
-                purchase_id=pr.id,
-                supplier_name=q.supplierName,
-                quote_amount=q.quoteAmount,
-                is_selected=1 if q.isSelected else 0,
-            )
-        )
-    db.commit()
-    db.refresh(pr)
-    return ok(
-        {
-            "id": pr.id,
-            "budgetItemId": pr.budget_item_id,
-            "purchaseType": pr.purchase_type,
-            "supplierName": pr.supplier_name,
-            "estimatedAmount": float(pr.estimated_amount),
-            "actualAmount": float(pr.actual_amount) if pr.actual_amount is not None else None,
-            "status": pr.status,
-            "quoteCount": len(req.quotes),
-        }
-    )
+    data["quoteCount"] = len(data["quotes"])
+    return ok(data)
 
 
 @router.get("/purchases")
@@ -193,72 +177,64 @@ def list_purchases(
     rows = db.execute(
         select(PurchaseRequest).where(PurchaseRequest.group_id == ctx.group_id).order_by(PurchaseRequest.id.desc())
     ).scalars().all()
-    return ok(
-        [
-            {
-                "id": p.id,
-                "budgetItemId": p.budget_item_id,
-                "purchaseType": p.purchase_type,
-                "supplierName": p.supplier_name,
-                "estimatedAmount": float(p.estimated_amount),
-                "actualAmount": float(p.actual_amount) if p.actual_amount is not None else None,
-                "status": p.status,
-            }
-            for p in rows
-        ]
-    )
+    return ok([serialize_purchase(db, p) for p in rows])
 
 
 @router.post("/purchases/{purchase_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_purchase(
     purchase_id: int,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
+    req: ApproveActionBody | None = None,
+    ctx: TenantContext = Depends(require_permission("purchase:approve")),
     db: Session = Depends(get_db),
 ):
-    pr = db.execute(
-        select(PurchaseRequest).where(PurchaseRequest.id == purchase_id, PurchaseRequest.group_id == ctx.group_id)
-    ).scalar_one_or_none()
-    if pr is None:
-        raise AppError(404, 40401, "采购申请不存在或不属于当前课题组")
-    if pr.status != "PENDING":
-        raise AppError(409, 40901, f"采购单当前状态为 {pr.status}，无法重复审批")
-    BudgetService.freeze(
-        db=db,
-        group_id=ctx.group_id,
-        budget_item_id=pr.budget_item_id,
-        amount=Decimal(str(pr.estimated_amount)),
-        ref_type="PURCHASE",
-        ref_id=pr.id,
-        operator_id=ctx.user.user_id,
-        remark=f"采购单 #{pr.id} 审批通过并冻结预算",
+    return ok(
+        PurchaseService.approve_purchase(
+            db, ctx.group_id, purchase_id, ctx.user.user_id, comment=(req.reason if req else "")
+        )
     )
-    pr.status = "APPROVED"
-    db.commit()
-    return ok({"id": pr.id, "status": pr.status, "frozenAmount": float(pr.estimated_amount)})
 
 
 @router.post("/purchases/{purchase_id}/reject", dependencies=[Depends(require_writable_license)])
 def reject_purchase(
     purchase_id: int,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
+    req: ApproveActionBody | None = None,
+    ctx: TenantContext = Depends(require_permission("purchase:approve")),
     db: Session = Depends(get_db),
 ):
-    pr = db.execute(
-        select(PurchaseRequest).where(PurchaseRequest.id == purchase_id, PurchaseRequest.group_id == ctx.group_id)
-    ).scalar_one_or_none()
-    if pr is None:
-        raise AppError(404, 40401, "采购申请不存在或不属于当前课题组")
-    if pr.status != "PENDING":
-        raise AppError(409, 40901, f"采购单当前状态为 {pr.status}，无法驳回")
-    pr.status = "REJECTED"
-    db.commit()
-    return ok({"id": pr.id, "status": pr.status})
+    return ok(
+        PurchaseService.reject_purchase(
+            db, ctx.group_id, purchase_id, ctx.user.user_id, reason=(req.reason if req else "")
+        )
+    )
+
+
+@router.post("/purchases/{purchase_id}/status", dependencies=[Depends(require_writable_license)])
+def transition_purchase_status(
+    purchase_id: int,
+    req: PurchaseStatusBody,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        PurchaseService.transition_status(
+            db=db,
+            group_id=ctx.group_id,
+            purchase_id=purchase_id,
+            target_status=req.status,
+            operator_id=ctx.user.user_id,
+            actor_role=ctx.role_code,
+            applicant_id=ctx.user.user_id,
+            actual_amount=req.actualAmount,
+            reason=req.reason,
+        ),
+        message="采购状态已更新",
+    )
 
 
 @router.post("/budget-items", dependencies=[Depends(require_writable_license)])
 def create_budget_item(
     req: CreateBudgetItemRequest,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN")),
+    ctx: TenantContext = Depends(require_permission("budget:manage")),
     db: Session = Depends(get_db),
 ):
     data = FinanceService.create_budget_item(
@@ -292,7 +268,7 @@ def list_budget_ledger(
 def freeze_budget(
     budget_item_id: int,
     req: FreezeBudgetRequest,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN")),
+    ctx: TenantContext = Depends(require_permission("budget:manage")),
     db: Session = Depends(get_db),
 ):
     item = BudgetService.freeze(
@@ -304,6 +280,44 @@ def freeze_budget(
         ref_id=req.refId,
         operator_id=ctx.user.user_id,
         remark=req.remark,
+    )
+    db.commit()
+    return ok(
+        {
+            "id": item.id,
+            "frozenAmount": float(item.frozen_amount),
+            "usedAmount": float(item.used_amount),
+            "version": item.version,
+        }
+    )
+
+
+@router.post("/budget-items/{budget_item_id}/unfreeze", dependencies=[Depends(require_writable_license)])
+def unfreeze_budget(
+    budget_item_id: int,
+    req: FreezeBudgetRequest,
+    ctx: TenantContext = Depends(require_permission("budget:manage")),
+    db: Session = Depends(get_db),
+):
+    item = BudgetService.unfreeze(
+        db=db,
+        group_id=ctx.group_id,
+        budget_item_id=budget_item_id,
+        amount=req.amount,
+        ref_type=req.refType,
+        ref_id=req.refId,
+        operator_id=ctx.user.user_id,
+        remark=req.remark or "手动解冻预算",
+    )
+    db.add(
+        SysAuditLog(
+            group_id=ctx.group_id,
+            operator_id=ctx.user.user_id,
+            action="BUDGET_MANUAL_UNFREEZE",
+            resource_type="BUDGET_ITEM",
+            resource_id=str(budget_item_id),
+            detail=json.dumps({"amount": float(req.amount), "refType": req.refType, "refId": req.refId, "remark": req.remark}, ensure_ascii=False),
+        )
     )
     db.commit()
     return ok(
@@ -360,7 +374,7 @@ def list_reimbursements(
 @router.post("/reimbursements/{reimb_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_reimbursement(
     reimb_id: int,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
+    ctx: TenantContext = Depends(require_permission("reimbursement:approve")),
     db: Session = Depends(get_db),
 ):
     data = FinanceService.approve_reimbursement(db, ctx.group_id, reimb_id, ctx.user.user_id)
@@ -371,7 +385,7 @@ def approve_reimbursement(
 def reject_reimbursement(
     reimb_id: int,
     req: RejectReimbursementRequest,
-    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
+    ctx: TenantContext = Depends(require_permission("reimbursement:approve")),
     db: Session = Depends(get_db),
 ):
     data = FinanceService.reject_reimbursement(db, ctx.group_id, reimb_id, ctx.user.user_id, req.reason)
@@ -411,6 +425,16 @@ def export_reconcile_csv(
     ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
     db: Session = Depends(get_db),
 ):
+    db.add(
+        SysAuditLog(
+            group_id=ctx.group_id,
+            operator_id=ctx.user.user_id,
+            action="REIMBURSEMENT_RECONCILE_EXPORT",
+            resource_type="REIMBURSEMENT",
+            detail=json.dumps({"exportBy": ctx.user.username}, ensure_ascii=False),
+        )
+    )
+    db.commit()
     csv_text = FinanceService.export_shadow_ledger_csv(db, ctx.group_id)
     return Response(
         content=csv_text.encode("utf-8"),

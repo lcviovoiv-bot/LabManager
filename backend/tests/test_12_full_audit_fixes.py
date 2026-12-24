@@ -42,6 +42,8 @@ def test_dashboard_purchases_approvals_and_archive_in_readonly_mode(test_env):
         names = set(zf.namelist())
         assert {"members.csv", "projects.csv", "budget_items.csv", "reimbursements.csv", "purchases.csv"}.issubset(names)
 
+    stu_auth = login_as(client, "stu_alpha", "StuAlpha#2026!")
+    stu_h = _headers(stu_auth["accessToken"], g1)
     # 2. Verify members list returns grade & researchTopic from student_profile
     mem_resp = client.get(f"/api/v1/groups/{g1}/members", headers=pi_h)
     assert mem_resp.status_code == 200
@@ -99,7 +101,7 @@ def test_dashboard_purchases_approvals_and_archive_in_readonly_mode(test_env):
                 {"supplierName": "C公司", "quoteAmount": 9000, "isSelected": False},
             ],
         },
-        headers=pi_h,
+        headers=stu_h,  # Student initiates purchase; PI approves (no self-approval)
     )
     assert good_pr.status_code == 200, good_pr.text
     pr_id = good_pr.json()["data"]["id"]

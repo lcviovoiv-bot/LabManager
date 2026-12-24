@@ -15,7 +15,12 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.models.core import SysAuditLog
 from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseRequest, Reimbursement
+from app.services.approval_service import ApprovalService
 from app.services.budget_service import BudgetService, compute_available, q2
+from app.services.purchase_service import (
+    PURCHASE_REIMB_LINKABLE_STATUSES,
+    compute_unreleased_purchase_freeze,
+)
 from app.utils.csv_safe import sanitize_csv_row
 from app.utils.invoice_parser import parse_invoice_ofd_bytes, parse_invoice_pdf_bytes
 from app.utils.reconcile_matcher import match_shadow_vs_school
@@ -276,6 +281,12 @@ class FinanceService:
                 raise AppError(404, 40401, "关联采购单不存在或不属于当前课题组")
             if pr.budget_item_id != budget_item_id:
                 raise AppError(400, 40001, "关联采购单与所选预算科目不一致")
+            if pr.status not in PURCHASE_REIMB_LINKABLE_STATUSES:
+                raise AppError(
+                    409,
+                    40901,
+                    f"关联采购单当前状态为 {pr.status}，仅审批通过且处于执行中的采购单可关联报销（防止释放未冻结预算）",
+                )
 
         if is_invoice_active(db, inv):
             raise AppError(409, 40901, f"发票号码 {inv} 已被有效/在途报销单使用，禁止重复报销")
@@ -295,6 +306,11 @@ class FinanceService:
         )
         db.add(reimb)
         try:
+            db.flush()
+            try:
+                ApprovalService.ensure_instance(db, group_id, "REIMBURSEMENT", reimb.id, applicant_id, amount=amt)
+            except AppError:
+                pass
             db.commit()
         except IntegrityError:
             db.rollback()
@@ -331,6 +347,37 @@ class FinanceService:
         if reimb.applicant_id == approver_id:
             raise AppError(403, 40301, "严禁自审：报销申请人不可审批本人单据")
 
+        instance, is_final = ApprovalService.approve_step(
+            db=db,
+            group_id=group_id,
+            biz_type="REIMBURSEMENT",
+            biz_id=reimb.id,
+            applicant_id=reimb.applicant_id,
+            approver_id=approver_id,
+            amount=q2(reimb.amount),
+            comment="报销审批通过",
+        )
+        if not is_final:
+            db.add(
+                SysAuditLog(
+                    group_id=group_id,
+                    operator_id=approver_id,
+                    action="REIMBURSEMENT_APPROVE_STEP",
+                    resource_type="REIMBURSEMENT",
+                    resource_id=str(reimb.id),
+                    detail=json.dumps({"instanceId": instance.id}, ensure_ascii=False),
+                )
+            )
+            ApprovalService.notify_user(
+                db, group_id, reimb.applicant_id, "报销审批进展", f"报销单 #{reimb.id} 已通过一级审批，待下一级审批。"
+            )
+            db.commit()
+            db.refresh(reimb)
+            out = serialize_reimbursement(reimb)
+            out["approvalInstanceId"] = instance.id
+            out["approvalPendingNextStep"] = True
+            return out
+
         now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
         claim = db.execute(
             update(Reimbursement)
@@ -353,7 +400,10 @@ class FinanceService:
                     PurchaseRequest.group_id == group_id,
                 )
             ).scalar_one_or_none()
-            if pr is not None and pr.freeze_released == 0:
+            # Only release budget freeze when purchase is genuinely approved/in-progress (never PENDING)
+            if pr is not None and pr.freeze_released == 0 and pr.status in PURCHASE_REIMB_LINKABLE_STATUSES:
+                unreleased = compute_unreleased_purchase_freeze(db, group_id, pr)
+                max_rel = min(q2(pr.estimated_amount), unreleased)
                 res_pr = db.execute(
                     update(PurchaseRequest)
                     .where(
@@ -363,8 +413,8 @@ class FinanceService:
                     )
                     .values(freeze_released=1)
                 )
-                if res_pr.rowcount == 1:
-                    release_freeze = q2(pr.estimated_amount)
+                if res_pr.rowcount == 1 and max_rel > Decimal("0.00"):
+                    release_freeze = max_rel
 
         try:
             BudgetService.consume(
@@ -423,6 +473,17 @@ class FinanceService:
             raise AppError(409, 40901, f"报销单当前状态为 {reimb.status}，不可驳回")
         if reimb.applicant_id == approver_id:
             raise AppError(403, 40301, "严禁自审：报销申请人不可审批本人单据")
+
+        ApprovalService.reject_instance(
+            db=db,
+            group_id=group_id,
+            biz_type="REIMBURSEMENT",
+            biz_id=reimb.id,
+            applicant_id=reimb.applicant_id,
+            approver_id=approver_id,
+            amount=q2(reimb.amount),
+            reason=reason or "报销驳回",
+        )
 
         now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
         claim = db.execute(

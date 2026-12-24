@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -38,11 +38,13 @@ class CreateBatchRequest(BaseModel):
     expireDate: date
     location: str | None = None
     batchCode: str | None = None
+    inDate: date | None = None
 
 
 class DirectClaimRequest(BaseModel):
     materialId: int
     quantity: Decimal = Field(gt=0)
+    idempotencyKey: str | None = Field(default=None, max_length=128)
 
 
 @router.post("/materials", dependencies=[Depends(require_writable_license)])
@@ -88,8 +90,19 @@ def create_batch(
         expire_date=req.expireDate,
         location=req.location,
         batch_code=req.batchCode,
+        in_date=req.inDate,
     )
     return ok(data)
+
+
+@router.get("/stock-batches")
+def list_stock_batches(
+    materialId: int | None = None,
+    onlyAvailable: bool = False,
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(StockService.list_batches(db, ctx.group_id, material_id=materialId, only_available=onlyAvailable))
 
 
 @router.get("/stock-batches/{batch_id}/label.svg")
@@ -105,18 +118,18 @@ def get_batch_label_svg(
 @router.post("/stock-usages/claim", dependencies=[Depends(require_writable_license)])
 def direct_claim(
     req: DirectClaimRequest,
+    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    data = StockService.deduct_fefo(
+    data = StockService.claim_with_idempotency(
         db=db,
         group_id=ctx.group_id,
         material_id=req.materialId,
         quantity=req.quantity,
-        source="DIRECT_CLAIM",
         operator_id=ctx.user.user_id,
+        idempotency_key=idempotency_key_header or req.idempotencyKey,
     )
-    db.commit()
     return ok(data)
 
 
@@ -130,6 +143,8 @@ def list_pending_reconcile(
 
 class ReconcileUsageRequest(BaseModel):
     remark: str = Field(default="", max_length=255)
+    adjustStock: bool = False
+    mode: str | None = Field(default=None, max_length=32)
 
 
 @router.post("/stock-usages/{usage_id}/reconcile", dependencies=[Depends(require_writable_license)])
@@ -145,5 +160,7 @@ def resolve_pending_reconcile(
         usage_id=usage_id,
         operator_id=ctx.user.user_id,
         remark=(req.remark if req else ""),
+        adjust_stock=(req.adjustStock if req else False),
+        mode=(req.mode if req else None),
     )
     return ok(data, message="库存差异已盘点核销")

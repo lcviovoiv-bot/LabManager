@@ -6,7 +6,8 @@ import re
 from datetime import date
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppError
@@ -56,24 +57,47 @@ class AchievementService:
         title: str | None = None,
     ) -> dict[str, Any]:
         norm_id = normalize_identifier(identifier)
-        norm_title = normalize_title(title) if title and title.strip() else None
+        norm_title = normalize_title(title)[:255] if title and title.strip() else None
 
-        existing = db.execute(
-            select(Achievement).where(Achievement.group_id == group_id)
-        ).scalars().all()
-
-        for row in existing:
-            if norm_id and normalize_identifier(row.identifier) == norm_id:
+        if norm_id:
+            hit = db.execute(
+                select(Achievement).where(
+                    Achievement.group_id == group_id,
+                    or_(
+                        Achievement.norm_identifier == norm_id,
+                        Achievement.identifier == norm_id,
+                    ),
+                )
+            ).scalars().first()
+            if hit is None:
+                # Fallback for legacy rows with non-normalized identifier strings
+                legacy_rows = db.execute(
+                    select(Achievement).where(
+                        Achievement.group_id == group_id,
+                        Achievement.norm_identifier.is_(None),
+                        Achievement.identifier.is_not(None),
+                    )
+                ).scalars().all()
+                hit = next((r for r in legacy_rows if normalize_identifier(r.identifier) == norm_id), None)
+            if hit is not None:
                 return {
                     "duplicate": True,
-                    "matchedId": row.id,
-                    "reason": f"DOI/专利号 {row.identifier} 已在成果 #{row.id} 登记",
+                    "matchedId": hit.id,
+                    "reason": f"DOI/专利号 {hit.identifier} 已在成果 #{hit.id} 登记",
                 }
-            if norm_title and normalize_title(row.title) == norm_title:
+
+        if norm_title:
+            hit = db.execute(
+                select(Achievement).where(
+                    Achievement.group_id == group_id,
+                    Achievement.norm_title == norm_title,
+                )
+            ).scalars().first()
+            if hit is not None:
                 return {
                     "duplicate": True,
-                    "matchedId": row.id,
-                    "reason": f"同名成果《{row.title}》已在 #{row.id} 登记",
+                    "matchedId": hit.id,
+                    "reason": f"同名成果《{hit.title}》已在 #{hit.id} 登记",
                 }
         return {"duplicate": False, "matchedId": None, "reason": None}
 
@@ -107,19 +131,26 @@ class AchievementService:
             raise AppError(409, 40901, f"成果查重拦截：{dup['reason']}")
 
         norm_id = normalize_identifier(identifier)
+        norm_t = (normalize_title(title) or "untitled")[:255]
         ach = Achievement(
             group_id=group_id,
             project_id=project_id,
             type=t,
             title=title.strip(),
             identifier=norm_id,
+            norm_identifier=norm_id,
+            norm_title=norm_t,
             authors=authors.strip() if authors else None,
             venue=venue.strip() if venue else None,
             publish_date=publish_date,
             file_object_key=file_object_key,
         )
         db.add(ach)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise AppError(409, 40901, "成果查重拦截：本组已登记相同 DOI/专利号或同名成果") from exc
         db.refresh(ach)
         return _serialize(ach)
 

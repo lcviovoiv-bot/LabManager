@@ -29,12 +29,58 @@ _PERMISSIONS = [
     (17, "audit:group_view", "查看本组审计日志", "M12"),
 ]
 
+# Aligned with docs/LabManager-开发文档-V2.0.md §5.2 AND the role guards enforced on API routes:
+# - GROUP_ADMIN has 9 (reimbursement:approve) & 11 (purchase:approve) because approval routes allow GROUP_ADMIN (受严禁自审约束)
+# - FINANCE_ADMIN has 9 & 11 (approval) and 7 (budget:manage), NOT 17 (audit:group_view belongs to PI per doc §5.2)
 _ROLE_PERMISSIONS = {
     1: list(range(1, 18)),  # PI: all group permissions
-    2: [1, 2, 3, 4, 5, 6, 8, 10, 12, 13, 14, 15, 16],  # GROUP_ADMIN
+    2: [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16],  # GROUP_ADMIN
     3: [1, 3, 6, 8, 10, 13, 15],  # MEMBER
-    4: [1, 7, 8, 9, 11, 17],  # FINANCE_ADMIN
+    4: [1, 7, 8, 9, 11],  # FINANCE_ADMIN
 }
+
+_ROLE_CODE_TO_ID = {1: "PI", 2: "GROUP_ADMIN", 3: "MEMBER", 4: "FINANCE_ADMIN"}
+
+
+def sync_permissions_and_role_matrix(db: Session) -> None:
+    """Idempotently sync sys_permission and align sys_role_permission with _ROLE_PERMISSIONS.
+
+    Roles 1..4 must already exist (FK constraint on sys_role_permission.role_id).
+    """
+    existing_perms = {
+        r[0] for r in db.execute(text("SELECT id FROM sys_permission")).fetchall()
+    }
+    for pid, pcode, pname, module in _PERMISSIONS:
+        if pid not in existing_perms:
+            db.execute(
+                text(
+                    "INSERT INTO sys_permission (id, perm_code, perm_name, module) "
+                    "VALUES (:id, :code, :name, :module)"
+                ),
+                {"id": pid, "code": pcode, "name": pname, "module": module},
+            )
+        else:
+            db.execute(
+                text("UPDATE sys_permission SET perm_code = :code, perm_name = :name, module = :module WHERE id = :id"),
+                {"id": pid, "code": pcode, "name": pname, "module": module},
+            )
+
+    expected_pairs = {(rid, pid) for rid, pids in _ROLE_PERMISSIONS.items() for pid in pids}
+    managed_role_ids = set(_ROLE_PERMISSIONS.keys())
+    rows = db.execute(text("SELECT role_id, permission_id FROM sys_role_permission")).fetchall()
+    current_pairs = {(int(r[0]), int(r[1])) for r in rows}
+    for rid, pid in current_pairs - expected_pairs:
+        if rid in managed_role_ids:
+            db.execute(
+                text("DELETE FROM sys_role_permission WHERE role_id = :rid AND permission_id = :pid"),
+                {"rid": rid, "pid": pid},
+            )
+    for rid, pid in expected_pairs - current_pairs:
+        db.execute(
+            text("INSERT INTO sys_role_permission (role_id, permission_id) VALUES (:rid, :pid)"),
+            {"rid": rid, "pid": pid},
+        )
+    db.flush()
 
 
 def seed_database(
@@ -58,30 +104,8 @@ def seed_database(
             db.add(SysRole(id=rid, role_code=code, role_name=name, description=desc))
     db.flush()
 
-    # Idempotently seed sys_permission and sys_role_permission (cross-dialect SQLite & MySQL)
-    existing_perms = {
-        r[0] for r in db.execute(text("SELECT id FROM sys_permission")).fetchall()
-    }
-    for pid, pcode, pname, module in _PERMISSIONS:
-        if pid not in existing_perms:
-            db.execute(
-                text(
-                    "INSERT INTO sys_permission (id, perm_code, perm_name, module) "
-                    "VALUES (:id, :code, :name, :module)"
-                ),
-                {"id": pid, "code": pcode, "name": pname, "module": module},
-            )
-
-    existing_rp = {
-        (r[0], r[1]) for r in db.execute(text("SELECT role_id, permission_id FROM sys_role_permission")).fetchall()
-    }
-    for rid, pids in _ROLE_PERMISSIONS.items():
-        for pid in pids:
-            if (rid, pid) not in existing_rp:
-                db.execute(
-                    text("INSERT INTO sys_role_permission (role_id, permission_id) VALUES (:rid, :pid)"),
-                    {"rid": rid, "pid": pid},
-                )
+    # Idempotently seed sys_permission and deterministically align sys_role_permission
+    sync_permissions_and_role_matrix(db)
 
     created_superadmin = False
     if db.query(SysUser).filter_by(username="superadmin").first() is None:

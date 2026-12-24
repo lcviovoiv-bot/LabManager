@@ -98,6 +98,11 @@ def test_env(tmp_path: Path, rsa_keypair, monkeypatch):
         if not db_url.startswith("sqlite"):
             db.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
             for tbl in (
+                "stock_idempotency",
+                "leave_request",
+                "approval_task",
+                "approval_instance",
+                "approval_flow",
                 "file_version",
                 "file_object",
                 "file_folder",
@@ -138,6 +143,10 @@ def test_env(tmp_path: Path, rsa_keypair, monkeypatch):
         role_mem = SysRole(id=3, role_code="MEMBER", role_name="学生/成员")
         role_fin = SysRole(id=4, role_code="FINANCE_ADMIN", role_name="财务管理员")
         db.add_all([role_pi, role_ga, role_mem, role_fin])
+        db.flush()
+        from app.core.seed import sync_permissions_and_role_matrix
+
+        sync_permissions_and_role_matrix(db)
 
         g1 = SysGroup(group_code="GRP-ALPHA", name="阿尔法课题组", department="化学学院", status=1)
         g2 = SysGroup(group_code="GRP-BETA", name="贝塔课题组", department="物理学院", status=1)

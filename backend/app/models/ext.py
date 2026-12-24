@@ -38,16 +38,21 @@ class FileFolder(Base):
 
 class FileObject(Base):
     __tablename__ = "file_object"
+    __table_args__ = (
+        UniqueConstraint("group_id", "folder_key", "file_name", name="uk_file_group_folder_name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     folder_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    folder_key: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     current_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     watermark_enabled: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
+    is_deleted: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
     uploaded_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
 
@@ -62,12 +67,17 @@ class FileVersion(Base):
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     uploaded_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
 
 
 class Achievement(Base):
     __tablename__ = "achievement"
+    __table_args__ = (
+        UniqueConstraint("group_id", "norm_identifier", name="uk_ach_group_identifier"),
+        UniqueConstraint("group_id", "norm_title", name="uk_ach_group_norm_title"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -75,6 +85,8 @@ class Achievement(Base):
     type: Mapped[str] = mapped_column(String(24), nullable=False)  # PAPER / PATENT / AWARD / OTHER
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     identifier: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    norm_identifier: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    norm_title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     authors: Mapped[str | None] = mapped_column(String(512), nullable=True)
     venue: Mapped[str | None] = mapped_column(String(255), nullable=True)
     publish_date: Mapped[date | None] = mapped_column(Date, nullable=True)

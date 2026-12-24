@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends
@@ -20,12 +22,13 @@ from app.api.deps import (
 )
 from app.core.database import get_db
 from app.core.exceptions import AppError, ok
-from app.models.core import SysGroupMember, SysRole, SysUser
-from app.models.ext import Achievement
-from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseRequest, Reimbursement
-from app.models.lab import Material, ProgressReport, Project, StockBatch, StockUsage
-from app.services.budget_service import BudgetService
+from app.models.core import Notice, SysAuditLog, SysGroupMember, SysRole, SysUser
+from app.models.ext import Achievement, FileObject, FileVersion, Instrument
+from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseQuote, PurchaseRequest, Reimbursement
+from app.models.lab import ExperimentData, Material, ProgressReport, Project, ProjectHandover, Reservation, StockBatch, StockUsage
+from app.services.approval_service import ApprovalService
 from app.services.finance_service import FinanceService
+from app.services.purchase_service import PurchaseService
 from app.utils.csv_safe import sanitize_csv_row
 
 router = APIRouter(tags=["Dashboard & Archive"])
@@ -41,49 +44,92 @@ def dashboard_summary(
     db: Session = Depends(get_db),
 ):
     gid = ctx.group_id
+    today = date.today()
     pending_approvals: list[dict] = []
 
-    reimb_rows = db.execute(
-        select(Reimbursement, SysUser)
-        .join(SysUser, SysUser.id == Reimbursement.applicant_id)
-        .where(Reimbursement.group_id == gid, Reimbursement.status == "PENDING")
-        .order_by(Reimbursement.id.desc())
-        .limit(20)
-    ).all()
-    for r, u in reimb_rows:
-        pending_approvals.append(
-            {
-                "taskId": f"REIMB-{r.id}",
-                "bizType": "REIMBURSEMENT",
-                "refId": r.id,
-                "applicantName": u.real_name,
-                "amount": float(r.amount),
-                "createdAt": r.created_at.isoformat(sep=" ", timespec="seconds") if r.created_at else "",
-            }
-        )
+    # Management/approver roles only see OTHER applicants' pending items (never expose others' amounts to MEMBERs,
+    # and never list an approver's own submissions because self-approval is forbidden)
+    if ctx.role_code in ("PI", "GROUP_ADMIN", "FINANCE_ADMIN"):
+        reimb_rows = db.execute(
+            select(Reimbursement, SysUser)
+            .join(SysUser, SysUser.id == Reimbursement.applicant_id)
+            .where(
+                Reimbursement.group_id == gid,
+                Reimbursement.status == "PENDING",
+                Reimbursement.applicant_id != ctx.user.user_id,
+            )
+            .order_by(Reimbursement.id.desc())
+            .limit(20)
+        ).all()
+        for r, u in reimb_rows:
+            pending_approvals.append(
+                {
+                    "taskId": f"REIMB-{r.id}",
+                    "bizType": "REIMBURSEMENT",
+                    "refId": r.id,
+                    "applicantName": u.real_name,
+                    "amount": float(r.amount),
+                    "createdAt": r.created_at.isoformat(sep=" ", timespec="seconds") if r.created_at else "",
+                }
+            )
 
-    pr_rows = db.execute(
-        select(PurchaseRequest, SysUser)
-        .join(SysUser, SysUser.id == PurchaseRequest.applicant_id)
-        .where(PurchaseRequest.group_id == gid, PurchaseRequest.status == "PENDING")
-        .order_by(PurchaseRequest.id.desc())
-        .limit(20)
-    ).all()
-    for p, u in pr_rows:
-        pending_approvals.append(
-            {
-                "taskId": f"PURCHASE-{p.id}",
-                "bizType": "PURCHASE",
-                "refId": p.id,
-                "applicantName": u.real_name,
-                "amount": float(p.estimated_amount),
-                "createdAt": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else "",
-            }
-        )
+        pr_rows = db.execute(
+            select(PurchaseRequest, SysUser)
+            .join(SysUser, SysUser.id == PurchaseRequest.applicant_id)
+            .where(
+                PurchaseRequest.group_id == gid,
+                PurchaseRequest.status == "PENDING",
+                PurchaseRequest.applicant_id != ctx.user.user_id,
+            )
+            .order_by(PurchaseRequest.id.desc())
+            .limit(20)
+        ).all()
+        for p, u in pr_rows:
+            pending_approvals.append(
+                {
+                    "taskId": f"PURCHASE-{p.id}",
+                    "bizType": "PURCHASE",
+                    "refId": p.id,
+                    "applicantName": u.real_name,
+                    "amount": float(p.estimated_amount),
+                    "createdAt": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else "",
+                }
+            )
 
-    budget_alerts = [
-        item for item in FinanceService.list_budget_items(db, gid) if float(item.get("executionRatePct") or 0) >= 80.0
+    # Caller's own pending submissions (safe for all roles to view)
+    my_reimbs = db.execute(
+        select(Reimbursement).where(
+            Reimbursement.group_id == gid,
+            Reimbursement.applicant_id == ctx.user.user_id,
+            Reimbursement.status.in_(("PENDING", "APPROVED")),
+        ).limit(10)
+    ).scalars().all()
+    my_purchases = db.execute(
+        select(PurchaseRequest).where(
+            PurchaseRequest.group_id == gid,
+            PurchaseRequest.applicant_id == ctx.user.user_id,
+            PurchaseRequest.status.in_(("PENDING", "APPROVED", "ORDERED", "ARRIVED")),
+        ).limit(10)
+    ).scalars().all()
+    my_submissions = [
+        {"bizType": "REIMBURSEMENT", "refId": r.id, "amount": float(r.amount), "status": r.status}
+        for r in my_reimbs
+    ] + [
+        {"bizType": "PURCHASE", "refId": p.id, "amount": float(p.estimated_amount), "status": p.status}
+        for p in my_purchases
     ]
+
+    # Budget alerts only expose sensitive financial figures to roles permitted to view budgets
+    can_view_budget = ctx.role_code in ("PI", "FINANCE_ADMIN", "GROUP_ADMIN")
+    budget_alerts = (
+        [
+            item
+            for item in FinanceService.list_budget_items(db, gid)
+            if float(item.get("executionRatePct") or 0) >= 80.0
+        ]
+        if can_view_budget
+        else []
+    )
 
     mat_rows = db.execute(select(Material).where(Material.group_id == gid)).scalars().all()
     low_stock_alerts: list[dict] = []
@@ -93,6 +139,7 @@ def dashboard_summary(
                 StockBatch.group_id == gid,
                 StockBatch.material_id == m.id,
                 StockBatch.status == 1,
+                StockBatch.expire_date >= today,
             )
         ).scalar_one()
         if Decimal(str(rem)) < Decimal(str(m.safety_stock or 0)):
@@ -106,7 +153,7 @@ def dashboard_summary(
                 }
             )
 
-    cutoff = date.today() + timedelta(days=30)
+    cutoff = today + timedelta(days=30)
     exp_rows = db.execute(
         select(StockBatch, Material)
         .join(Material, Material.id == StockBatch.material_id)
@@ -114,6 +161,7 @@ def dashboard_summary(
             StockBatch.group_id == gid,
             StockBatch.status == 1,
             StockBatch.remaining_qty > 0,
+            StockBatch.expire_date >= today,
             StockBatch.expire_date <= cutoff,
         )
         .order_by(StockBatch.expire_date.asc())
@@ -161,6 +209,7 @@ def dashboard_summary(
     return ok(
         {
             "pendingApprovals": pending_approvals,
+            "mySubmissions": my_submissions,
             "budgetAlerts": budget_alerts,
             "lowStockAlerts": low_stock_alerts,
             "expiringBatches": expiring_batches,
@@ -170,6 +219,16 @@ def dashboard_summary(
     )
 
 
+def _parse_id_suffix(raw: str, prefix: str, original: str) -> int:
+    try:
+        val = int(raw[len(prefix):])
+        if val <= 0:
+            raise ValueError("non-positive id")
+        return val
+    except (ValueError, IndexError):
+        raise AppError(400, 40001, f"无法识别的审批任务编号: {original}")
+
+
 def _dispatch_approval(
     db: Session,
     ctx: TenantContext,
@@ -177,39 +236,38 @@ def _dispatch_approval(
     approve: bool,
     reason: str = "",
 ) -> dict:
-    raw = str(task_id).strip().upper()
+    raw = str(task_id or "").strip().upper()
+    if not raw:
+        raise AppError(400, 40001, "审批任务编号不能为空")
+
+    if raw.startswith("TASK-"):
+        task_pk = _parse_id_suffix(raw, "TASK-", task_id)
+        inst = ApprovalService.get_task_context(db, task_pk, ctx.group_id)
+        raw = f"{inst.biz_type}-{inst.biz_id}"
+        if inst.biz_type == "REIMBURSEMENT":
+            raw = f"REIMB-{inst.biz_id}"
+        elif inst.biz_type == "PURCHASE":
+            raw = f"PURCHASE-{inst.biz_id}"
+
     if raw.startswith("REIMB-"):
-        rid = int(raw.split("-", 1)[1])
+        rid = _parse_id_suffix(raw, "REIMB-", task_id)
         if approve:
             return FinanceService.approve_reimbursement(db, ctx.group_id, rid, ctx.user.user_id)
         return FinanceService.reject_reimbursement(db, ctx.group_id, rid, ctx.user.user_id, reason)
     if raw.startswith("PURCHASE-"):
-        pid = int(raw.split("-", 1)[1])
-        pr = db.execute(
-            select(PurchaseRequest).where(PurchaseRequest.id == pid, PurchaseRequest.group_id == ctx.group_id)
-        ).scalar_one_or_none()
-        if pr is None:
-            raise AppError(404, 40401, "采购申请不存在或不属于当前课题组")
-        if pr.status != "PENDING":
-            raise AppError(409, 40901, f"当前采购单状态为 {pr.status}，无法重复审批")
+        pid = _parse_id_suffix(raw, "PURCHASE-", task_id)
         if approve:
-            BudgetService.freeze(
-                db=db,
-                group_id=ctx.group_id,
-                budget_item_id=pr.budget_item_id,
-                amount=Decimal(str(pr.estimated_amount)),
-                ref_type="PURCHASE",
-                ref_id=pr.id,
-                operator_id=ctx.user.user_id,
-                remark=f"采购单 #{pr.id} 审批冻结",
-            )
-            pr.status = "APPROVED"
-        else:
-            pr.status = "REJECTED"
-        db.commit()
-        return {"id": pr.id, "status": pr.status}
+            return PurchaseService.approve_purchase(db, ctx.group_id, pid, ctx.user.user_id, comment=reason)
+        return PurchaseService.reject_purchase(db, ctx.group_id, pid, ctx.user.user_id, reason)
+    if raw.startswith("LEAVE-"):
+        lid = _parse_id_suffix(raw, "LEAVE-", task_id)
+        from app.services.member_admin_service import LeaveService
+
+        return LeaveService.review_leave(db, ctx.group_id, lid, ctx.user.user_id, approve, reason)
     if raw.isdigit():
         rid = int(raw)
+        if rid <= 0:
+            raise AppError(400, 40001, f"无法识别的审批任务编号: {task_id}")
         if approve:
             return FinanceService.approve_reimbursement(db, ctx.group_id, rid, ctx.user.user_id)
         return FinanceService.reject_reimbursement(db, ctx.group_id, rid, ctx.user.user_id, reason)
@@ -249,10 +307,10 @@ def _to_csv_bytes(headers: list[str], rows: list[list]) -> bytes:
 
 @router.get("/group/export-archive")
 def export_group_archive(
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
     db: Session = Depends(get_db),
 ):
-    """M12 课题组全量数据归档导出 ZIP（License 只读模式下永久开放，防数据锁定）."""
+    """M12 课题组全量数据归档导出 ZIP（仅 PI/GROUP_ADMIN；License 只读模式下永久开放，含二进制文件与完整性清单）."""
     gid = ctx.group_id
     mem_rows = db.execute(
         select(SysGroupMember, SysUser, SysRole)
@@ -262,112 +320,200 @@ def export_group_archive(
     ).all()
     projects = db.execute(select(Project).where(Project.group_id == gid)).scalars().all()
     reports = db.execute(select(ProgressReport).where(ProgressReport.group_id == gid)).scalars().all()
+    exp_data = db.execute(select(ExperimentData).where(ExperimentData.group_id == gid)).scalars().all()
     funds = db.execute(select(Fund).where(Fund.group_id == gid)).scalars().all()
     budgets = db.execute(select(BudgetItem).where(BudgetItem.group_id == gid)).scalars().all()
     ledgers = db.execute(select(BudgetLedger).where(BudgetLedger.group_id == gid)).scalars().all()
     reimbs = db.execute(select(Reimbursement).where(Reimbursement.group_id == gid)).scalars().all()
     purchases = db.execute(select(PurchaseRequest).where(PurchaseRequest.group_id == gid)).scalars().all()
+    quotes = db.execute(
+        select(PurchaseQuote).join(PurchaseRequest, PurchaseRequest.id == PurchaseQuote.purchase_id).where(
+            PurchaseRequest.group_id == gid
+        )
+    ).scalars().all()
     materials = db.execute(select(Material).where(Material.group_id == gid)).scalars().all()
     batches = db.execute(select(StockBatch).where(StockBatch.group_id == gid)).scalars().all()
+    usages = db.execute(select(StockUsage).where(StockUsage.group_id == gid)).scalars().all()
     achievements = db.execute(select(Achievement).where(Achievement.group_id == gid)).scalars().all()
+    instruments = db.execute(select(Instrument).where(Instrument.group_id == gid)).scalars().all()
+    reservations = db.execute(select(Reservation).where(Reservation.group_id == gid)).scalars().all()
+    notices = db.execute(select(Notice).where(Notice.group_id == gid)).scalars().all()
+    handovers = db.execute(select(ProjectHandover).where(ProjectHandover.group_id == gid)).scalars().all()
+    audit_logs = db.execute(select(SysAuditLog).where(SysAuditLog.group_id == gid)).scalars().all()
+
+    csv_entries: dict[str, bytes] = {
+        "members.csv": _to_csv_bytes(
+            ["user_id", "username", "real_name", "role_code", "status"],
+            [[u.id, u.username, u.real_name, r.role_code, m.status] for m, u, r in mem_rows],
+        ),
+        "projects.csv": _to_csv_bytes(
+            ["id", "project_code", "name", "source_type", "status", "owner_id"],
+            [[p.id, p.project_code, p.name, p.source_type, p.status, p.owner_id] for p in projects],
+        ),
+        "progress_reports.csv": _to_csv_bytes(
+            ["id", "project_id", "author_id", "period", "content", "content_hash", "mentor_comment", "score"],
+            [
+                [r.id, r.project_id, r.author_id, r.period, r.content, r.content_hash, r.mentor_comment or "", r.score or ""]
+                for r in reports
+            ],
+        ),
+        "experiment_data.csv": _to_csv_bytes(
+            ["id", "project_id", "batch_label", "content_hash", "payload_text", "is_locked", "uploader_id"],
+            [
+                [e.id, e.project_id, e.batch_label, f"sha256:{e.content_hash}", e.payload_text or "", e.is_locked, e.uploader_id]
+                for e in exp_data
+            ],
+        ),
+        "funds.csv": _to_csv_bytes(
+            ["id", "fund_code", "name", "source_type", "total_amount"],
+            [[f.id, f.fund_code, f.name, f.source_type, f.total_amount] for f in funds],
+        ),
+        "budget_items.csv": _to_csv_bytes(
+            ["id", "fund_id", "category", "budget_amount", "frozen_amount", "used_amount"],
+            [[b.id, b.fund_id, b.category, b.budget_amount, b.frozen_amount, b.used_amount] for b in budgets],
+        ),
+        "budget_ledger.csv": _to_csv_bytes(
+            ["id", "budget_item_id", "biz_type", "ref_type", "ref_id", "amount", "balance_after", "remark"],
+            [[l.id, l.budget_item_id, l.biz_type, l.ref_type, l.ref_id, l.amount, l.balance_after, l.remark or ""] for l in ledgers],
+        ),
+        "reimbursements.csv": _to_csv_bytes(
+            ["id", "budget_item_id", "purchase_id", "invoice_no", "seller_name", "amount", "reversed_amount", "status"],
+            [
+                [r.id, r.budget_item_id, r.purchase_id or "", r.invoice_no, r.seller_name or "", r.amount, r.reversed_amount, r.status]
+                for r in reimbs
+            ],
+        ),
+        "purchases.csv": _to_csv_bytes(
+            ["id", "budget_item_id", "purchase_type", "supplier_name", "estimated_amount", "actual_amount", "status", "freeze_released"],
+            [
+                [
+                    p.id,
+                    p.budget_item_id,
+                    p.purchase_type,
+                    p.supplier_name or "",
+                    p.estimated_amount,
+                    p.actual_amount or "",
+                    p.status,
+                    p.freeze_released,
+                ]
+                for p in purchases
+            ],
+        ),
+        "purchase_quotes.csv": _to_csv_bytes(
+            ["id", "purchase_id", "supplier_name", "quote_amount", "is_selected"],
+            [[q.id, q.purchase_id, q.supplier_name, q.quote_amount, q.is_selected] for q in quotes],
+        ),
+        "materials.csv": _to_csv_bytes(
+            ["id", "name", "cas_no", "brand", "base_unit", "safety_stock", "hazard_level"],
+            [[m.id, m.name, m.cas_no or "", m.brand or "", m.base_unit, m.safety_stock, m.hazard_level] for m in materials],
+        ),
+        "stock_batches.csv": _to_csv_bytes(
+            ["id", "material_id", "batch_code", "initial_qty", "remaining_qty", "location", "expire_date", "status"],
+            [
+                [b.id, b.material_id, b.batch_code, b.initial_qty, b.remaining_qty, b.location or "", b.expire_date, b.status]
+                for b in batches
+            ],
+        ),
+        "stock_usages.csv": _to_csv_bytes(
+            ["id", "material_id", "batch_id", "quantity", "source", "usage_status", "operator_id"],
+            [[u.id, u.material_id, u.batch_id or "", u.quantity, u.source, u.usage_status, u.operator_id] for u in usages],
+        ),
+        "achievements.csv": _to_csv_bytes(
+            ["id", "type", "title", "identifier", "authors", "venue", "publish_date"],
+            [
+                [a.id, a.type, a.title, a.identifier or "", a.authors or "", a.venue or "", a.publish_date or ""]
+                for a in achievements
+            ],
+        ),
+        "instruments.csv": _to_csv_bytes(
+            ["id", "asset_code", "name", "model", "location", "visibility", "status"],
+            [[i.id, i.asset_code, i.name, i.model or "", i.location or "", i.visibility, i.status] for i in instruments],
+        ),
+        "reservations.csv": _to_csv_bytes(
+            ["id", "instrument_id", "user_id", "start_time", "end_time", "status"],
+            [[r.id, r.instrument_id, r.user_id, r.start_time.isoformat(), r.end_time.isoformat(), r.status] for r in reservations],
+        ),
+        "notices.csv": _to_csv_bytes(
+            ["id", "title", "content", "publisher_id", "created_at"],
+            [[n.id, n.title, n.content, n.publisher_id, n.created_at.isoformat()] for n in notices],
+        ),
+        "project_handovers.csv": _to_csv_bytes(
+            ["id", "project_id", "from_user_id", "to_user_id", "status"],
+            [[h.id, h.project_id, h.from_user_id, h.to_user_id, h.status] for h in handovers],
+        ),
+        "audit_logs.csv": _to_csv_bytes(
+            ["id", "operator_id", "action", "resource_type", "resource_id", "detail", "created_at"],
+            [
+                [a.id, a.operator_id or "", a.action, a.resource_type, a.resource_id or "", a.detail or "", a.created_at.isoformat()]
+                for a in audit_logs
+            ],
+        ),
+    }
+
+    # Collect current-version binary files (bounded to prevent OOM on huge archives)
+    from app.services.file_service import _storage_root
+
+    storage_root = _storage_root()
+    file_blobs: dict[str, bytes] = {}
+    total_bytes = 0
+    max_archive_bytes = 500 * 1024 * 1024
+    file_objs = db.execute(
+        select(FileObject, FileVersion)
+        .join(
+            FileVersion,
+            (FileVersion.file_id == FileObject.id) & (FileVersion.version_no == FileObject.current_version),
+        )
+        .where(FileObject.group_id == gid, FileObject.is_deleted == 0)
+    ).all()
+    for fobj, ver in file_objs:
+        if total_bytes >= max_archive_bytes:
+            break
+        p = storage_root / ver.object_key
+        if p.exists() and p.is_file():
+            data = p.read_bytes()
+            safe_archive_name = f"{fobj.id}_v{fobj.current_version}_{PathName(fobj.file_name)}"
+            file_blobs[f"files/{safe_archive_name}"] = data
+            total_bytes += len(data)
+
+    all_entries = {**csv_entries, **file_blobs}
+    manifest = {
+        "groupId": gid,
+        "exportedAt": datetime.now(timezone.utc).isoformat(),
+        "exportedBy": ctx.user.username,
+        "entryCount": len(all_entries),
+        "filesIncluded": len(file_blobs),
+        "sha256": {name: hashlib.sha256(content).hexdigest() for name, content in sorted(all_entries.items())},
+    }
+
+    db.add(
+        SysAuditLog(
+            group_id=gid,
+            operator_id=ctx.user.user_id,
+            action="GROUP_ARCHIVE_EXPORT",
+            resource_type="GROUP_ARCHIVE",
+            resource_id=str(gid),
+            detail=json.dumps({"filesIncluded": len(file_blobs), "totalBytes": total_bytes}, ensure_ascii=False),
+        )
+    )
+    db.commit()
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(
-            "members.csv",
-            _to_csv_bytes(
-                ["user_id", "username", "real_name", "role_code", "status"],
-                [[u.id, u.username, u.real_name, r.role_code, m.status] for m, u, r in mem_rows],
-            ),
-        )
-        zf.writestr(
-            "projects.csv",
-            _to_csv_bytes(
-                ["id", "project_code", "name", "source_type", "status", "owner_id"],
-                [[p.id, p.project_code, p.name, p.source_type, p.status, p.owner_id] for p in projects],
-            ),
-        )
-        zf.writestr(
-            "progress_reports.csv",
-            _to_csv_bytes(
-                ["id", "project_id", "author_id", "period", "content", "content_hash"],
-                [[r.id, r.project_id, r.author_id, r.period, r.content, r.content_hash] for r in reports],
-            ),
-        )
-        zf.writestr(
-            "funds.csv",
-            _to_csv_bytes(
-                ["id", "fund_code", "name", "source_type", "total_amount"],
-                [[f.id, f.fund_code, f.name, f.source_type, f.total_amount] for f in funds],
-            ),
-        )
-        zf.writestr(
-            "budget_items.csv",
-            _to_csv_bytes(
-                ["id", "fund_id", "category", "budget_amount", "frozen_amount", "used_amount"],
-                [[b.id, b.fund_id, b.category, b.budget_amount, b.frozen_amount, b.used_amount] for b in budgets],
-            ),
-        )
-        zf.writestr(
-            "budget_ledger.csv",
-            _to_csv_bytes(
-                ["id", "budget_item_id", "biz_type", "ref_type", "ref_id", "amount", "balance_after", "remark"],
-                [
-                    [l.id, l.budget_item_id, l.biz_type, l.ref_type, l.ref_id, l.amount, l.balance_after, l.remark or ""]
-                    for l in ledgers
-                ],
-            ),
-        )
-        zf.writestr(
-            "reimbursements.csv",
-            _to_csv_bytes(
-                ["id", "budget_item_id", "invoice_no", "seller_name", "amount", "reversed_amount", "status"],
-                [
-                    [r.id, r.budget_item_id, r.invoice_no, r.seller_name or "", r.amount, r.reversed_amount, r.status]
-                    for r in reimbs
-                ],
-            ),
-        )
-        zf.writestr(
-            "purchases.csv",
-            _to_csv_bytes(
-                ["id", "budget_item_id", "purchase_type", "supplier_name", "estimated_amount", "actual_amount", "status"],
-                [
-                    [p.id, p.budget_item_id, p.purchase_type, p.supplier_name or "", p.estimated_amount, p.actual_amount or "", p.status]
-                    for p in purchases
-                ],
-            ),
-        )
-        zf.writestr(
-            "materials.csv",
-            _to_csv_bytes(
-                ["id", "name", "cas_no", "brand", "base_unit", "safety_stock", "hazard_level"],
-                [[m.id, m.name, m.cas_no or "", m.brand or "", m.base_unit, m.safety_stock, m.hazard_level] for m in materials],
-            ),
-        )
-        zf.writestr(
-            "stock_batches.csv",
-            _to_csv_bytes(
-                ["id", "material_id", "batch_code", "initial_qty", "remaining_qty", "location", "expire_date", "status"],
-                [
-                    [b.id, b.material_id, b.batch_code, b.initial_qty, b.remaining_qty, b.location or "", b.expire_date, b.status]
-                    for b in batches
-                ],
-            ),
-        )
-        zf.writestr(
-            "achievements.csv",
-            _to_csv_bytes(
-                ["id", "type", "title", "identifier", "authors", "venue", "publish_date"],
-                [
-                    [a.id, a.type, a.title, a.identifier or "", a.authors or "", a.venue or "", a.publish_date or ""]
-                    for a in achievements
-                ],
-            ),
-        )
+        for name, content in csv_entries.items():
+            zf.writestr(name, content)
+        for name, content in file_blobs.items():
+            zf.writestr(name, content)
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
 
     return Response(
         content=zip_buf.getvalue(),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="group-{gid}-archive.zip"'},
     )
+
+
+def PathName(name: str) -> str:
+    import pathlib
+
+    cleaned = pathlib.Path(name or "unnamed.bin").name.replace("\n", "").replace("\r", "")
+    return cleaned[:120] or "unnamed.bin"

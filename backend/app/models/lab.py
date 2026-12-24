@@ -84,6 +84,7 @@ class ExperimentData(Base):
     batch_label: Mapped[str] = mapped_column(String(64), nullable=False)
     file_object_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_locked: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
     uploader_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
@@ -91,6 +92,9 @@ class ExperimentData(Base):
 
 class ProgressReport(Base):
     __tablename__ = "progress_report"
+    __table_args__ = (
+        UniqueConstraint("project_id", "author_id", "period", name="uk_progress_project_author_period"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -142,4 +146,15 @@ class Reservation(Base):
     status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     checked_in_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+
+class StockIdempotency(Base):
+    __tablename__ = "stock_idempotency"
+    __table_args__ = (UniqueConstraint("group_id", "idempotency_key", name="uk_stock_idem_group_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)

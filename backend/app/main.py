@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import achievements, auth, dashboard, files, finance, health, instruments, license, members, notices, projects, stock
+from app.api.v1 import achievements, admin, auth, dashboard, files, finance, health, instruments, license, members, notices, projects, stock, system
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 
@@ -43,5 +43,7 @@ def create_app() -> FastAPI:
     app.include_router(instruments.router, prefix=settings.API_PREFIX)
     app.include_router(files.router, prefix=settings.API_PREFIX)
     app.include_router(achievements.router, prefix=settings.API_PREFIX)
+    app.include_router(admin.router, prefix=settings.API_PREFIX)
+    app.include_router(system.router, prefix=settings.API_PREFIX)
 
     return app

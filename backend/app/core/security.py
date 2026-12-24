@@ -18,6 +18,31 @@ def hash_password(plain_password: str) -> str:
     return bcrypt.hashpw(plain_password.encode("utf-8"), salt).decode("utf-8")
 
 
+_WEAK_PASSWORDS = {
+    "1234567890",
+    "password",
+    "password123",
+    "admin123456",
+    "qwertyuiop",
+    "iloveyou",
+}
+
+
+def validate_password_strength(password: str, username: str = "") -> str:
+    """Enforce strong password policy for user creation / password changes."""
+    pwd = password or ""
+    if len(pwd) < 10 or len(pwd) > 128:
+        raise AppError(400, 40001, "密码长度必须为 10~128 个字符")
+    if not any(ch.isalpha() for ch in pwd) or not any(ch.isdigit() for ch in pwd):
+        raise AppError(400, 40001, "密码必须同时包含字母和数字")
+    lower = pwd.lower()
+    if lower in _WEAK_PASSWORDS or "password" in lower or "123456" in pwd:
+        raise AppError(400, 40001, "密码包含常见弱口令组合，请更换更复杂的密码")
+    if username and username.lower() in lower:
+        raise AppError(400, 40001, "密码不能包含用户名")
+    return pwd
+
+
 def verify_password(plain_password: str, password_hash: str) -> bool:
     if not password_hash or not password_hash.startswith("$2"):
         return False
