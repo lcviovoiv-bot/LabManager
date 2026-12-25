@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -9,6 +10,10 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger("labmanager.exceptions")
+
+
+def _ts_ms() -> int:
+    return int(time.time() * 1000)
 
 
 class AppError(Exception):
@@ -23,7 +28,15 @@ class AppError(Exception):
 
 
 def ok(data: Any = None, message: str = "OK") -> dict[str, Any]:
-    return {"code": 0, "message": message, "data": data}
+    return {"code": 0, "message": message, "data": data, "timestamp": _ts_ms()}
+
+
+def _sanitize_validation_errors(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        item = {k: v for k, v in err.items() if k != "input"}
+        sanitized.append(item)
+    return sanitized
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -31,7 +44,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content={"code": exc.code, "message": exc.message, "data": exc.data},
+            content={"code": exc.code, "message": exc.message, "data": exc.data, "timestamp": _ts_ms()},
         )
 
     @app.exception_handler(RequestValidationError)
@@ -41,7 +54,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             content={
                 "code": 42201,
                 "message": "请求参数校验失败",
-                "data": {"errors": exc.errors()},
+                "data": {"errors": _sanitize_validation_errors(exc.errors())},
+                "timestamp": _ts_ms(),
             },
         )
 
@@ -53,6 +67,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "code": exc.status_code * 100 + 1,
                 "message": str(exc.detail) if exc.detail else "HTTP 请求异常",
                 "data": None,
+                "timestamp": _ts_ms(),
             },
         )
 
@@ -65,5 +80,6 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "code": 50001,
                 "message": "服务器内部错误，请稍后重试",
                 "data": None,
+                "timestamp": _ts_ms(),
             },
         )

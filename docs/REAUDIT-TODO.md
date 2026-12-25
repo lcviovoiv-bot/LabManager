@@ -122,13 +122,13 @@
 
 ---
 
-## 五、S3 其余中低危尾项（按迭代收口）
+## 五、S3 其余中低危尾项（已全部收口）
 
-- [ ] `backend/app/api/deps.py:109, 114`：补 `isascii()` 防 Unicode 上标数字 `²` 触发 500；新增 `POST /api/v1/reimbursements/{id}/cancel` 防单 PI 组发票号永久锁死。
-- [ ] `backend/app/api/v1/files.py:63` & `utils/invoice_parser.py:69-82`：上传改为有界分块读取 + 扩展名/MIME 白名单；OFD 改流式有界解压并拦截 `<!DOCTYPE`/`<!ENTITY`。
-- [ ] `backend/app/models/*.py`：统一主键 `BIGINT_PK`，归档或移除误导性的 `db/seed/V1__seed_data.sql`。
-- [ ] `backend/app/main.py:30` & `core/exceptions.py:23-69`：CORS `allow_headers` 补 `Idempotency-Key`；422 错误剔除 `input` 原文防回显密码，补齐 `timestamp`。
-- [ ] `apps/h5/src/App.vue` & `public/manifest.json`：补齐切换课题组表单重置、错误 Toast 提示与 PWA 图标。
+- [x] `backend/app/api/deps.py:109, 114`：补 `isascii()` 防 Unicode 上标数字 `²` 触发 500；新增 `POST /api/v1/reimbursements/{id}/cancel`（含 Alembic `0005_s3_reimb_cancel_flag` 更新 MySQL `active_flag`）防单 PI 组发票号永久锁死。
+- [x] `backend/app/api/v1/files.py` & `utils/invoice_parser.py`：上传改为有界分块读取 + 扩展名/MIME 危险类型拦截；OFD 改流式有界解压并拦截 `<!DOCTYPE`/`<!ENTITY`。
+- [x] `backend/app/models/*.py`：统一主键 `BIGINT_PK`，移除误导性的 `db/seed/V1__seed_data.sql`。
+- [x] `backend/app/main.py:30` & `core/exceptions.py:23-69`：CORS `allow_headers` 补 `Idempotency-Key`；422 错误剔除 `input` 原文防回显密码，补齐 `timestamp`。
+- [x] `apps/h5/src/App.vue` & `public/manifest.json`：补齐切换课题组表单重置、错误 Toast 提示、超管提示与 PWA 图标。
 
 ---
 

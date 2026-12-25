@@ -247,6 +247,14 @@ async function loadDashboard() {
       currentGroupId.value = groups.value[0].groupId
       localStorage.setItem('lm_current_group_id', String(currentGroupId.value))
     }
+    if (groups.value.length === 0) {
+      pendingApprovals.value = []
+      mySubmissions.value = []
+      budgetItems.value = []
+      purchases.value = []
+      await refreshLicense()
+      return
+    }
     const [sumRes, biRes, pRes]: any = await Promise.all([
       http.get('/dashboard/summary'),
       http.get('/budget-items'),
@@ -260,8 +268,8 @@ async function loadDashboard() {
       voucher.budgetItemId = budgetItems.value[0].id
     }
     await refreshLicense()
-  } catch {
-    // 非业务组账号或网络异常时静默
+  } catch (err: any) {
+    showFailToast(err?.response?.data?.message || '工作台数据加载失败，请检查网络或权限')
   }
 }
 
@@ -288,7 +296,11 @@ async function doLogin() {
       localStorage.setItem('lm_current_group_id', String(currentGroupId.value))
     }
     isLoggedIn.value = true
-    showSuccessToast('登录成功')
+    if (data.user?.isSuperAdmin) {
+      showToast('超级管理员不参与课题组业务，请使用 PC 端进行实例与授权管理')
+    } else {
+      showSuccessToast('登录成功')
+    }
     await loadDashboard()
   } catch (err: any) {
     showFailToast(err?.response?.data?.message || '登录失败')
@@ -304,7 +316,17 @@ async function doLogout() {
   } catch {
     // 即使登出接口异常也清理本地状态
   } finally {
-    localStorage.clear()
+    for (const k of [
+      'lm_access_token',
+      'lm_refresh_token',
+      'lm_user_id',
+      'lm_real_name',
+      'lm_super_admin',
+      'lm_role_code',
+      'lm_current_group_id'
+    ]) {
+      localStorage.removeItem(k)
+    }
     isLoggedIn.value = false
     groups.value = []
     pendingApprovals.value = []
@@ -318,6 +340,14 @@ async function doLogout() {
 
 function onGroupChange() {
   localStorage.setItem('lm_current_group_id', String(currentGroupId.value))
+  voucher.budgetItemId = null
+  voucher.purchaseId = null
+  voucher.invoiceNo = ''
+  voucher.invoiceDate = ''
+  voucher.sellerName = ''
+  voucher.amount = ''
+  voucher.duplicateWarning = false
+  lastClaimWarning.value = ''
   loadDashboard()
 }
 

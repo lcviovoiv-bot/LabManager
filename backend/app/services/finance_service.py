@@ -26,7 +26,7 @@ from app.services.purchase_service import (
 from app.utils.csv_safe import sanitize_csv_row
 from app.utils.invoice_parser import parse_invoice_ofd_bytes, parse_invoice_pdf_bytes
 from app.utils.reconcile_matcher import match_shadow_vs_school
-ACTIVE_EXCLUDED_STATUSES = ("REJECTED", "REVERSED")
+ACTIVE_EXCLUDED_STATUSES = ("REJECTED", "REVERSED", "CANCELLED")
 
 
 def normalize_invoice_no(invoice_no: str | None) -> str:
@@ -556,6 +556,59 @@ class FinanceService:
                 group_id=group_id,
                 operator_id=approver_id,
                 action="REIMBURSEMENT_REJECT",
+                resource_type="REIMBURSEMENT",
+                resource_id=str(reimb.id),
+                detail=json.dumps({"invoiceNo": reimb.invoice_no, "reason": reason}, ensure_ascii=False),
+            )
+        )
+        db.commit()
+        db.refresh(reimb)
+        return serialize_reimbursement(reimb)
+
+    @staticmethod
+    def cancel_reimbursement(
+        db: Session,
+        group_id: int,
+        reimb_id: int,
+        applicant_id: int,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        reimb = db.execute(
+            select(Reimbursement).where(
+                Reimbursement.id == reimb_id,
+                Reimbursement.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if reimb is None:
+            raise AppError(404, 40401, "报销单不存在或不属于当前课题组")
+        if reimb.applicant_id != applicant_id:
+            raise AppError(403, 40301, "仅报销单申请人本人可撤回待审批报销单")
+        if reimb.status != "PENDING":
+            raise AppError(409, 40901, f"报销单当前状态为 {reimb.status}，仅 PENDING 状态允许撤回")
+
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        claim = db.execute(
+            update(Reimbursement)
+            .where(
+                Reimbursement.id == reimb.id,
+                Reimbursement.group_id == group_id,
+                Reimbursement.status == "PENDING",
+            )
+            .values(status="CANCELLED", updated_at=now_naive)
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "报销单已被审批处理，无法撤回")
+
+        ApprovalService.cancel_pending_instance(
+            db, group_id, "REIMBURSEMENT", reimb.id, reason=reason or "申请人主动撤回"
+        )
+        db.expire(reimb)
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=applicant_id,
+                action="REIMBURSEMENT_CANCEL",
                 resource_type="REIMBURSEMENT",
                 resource_id=str(reimb.id),
                 detail=json.dumps({"invoiceNo": reimb.invoice_no, "reason": reason}, ensure_ascii=False),

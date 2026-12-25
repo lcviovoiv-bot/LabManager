@@ -8,11 +8,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
+BIGINT_PK = BigInteger().with_variant(Integer(), "sqlite")
+
 
 class Fund(Base):
     __tablename__ = "fund"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     fund_code: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -27,7 +29,7 @@ class Fund(Base):
 class BudgetItem(Base):
     __tablename__ = "budget_item"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     fund_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("fund.id"), nullable=False)
     category: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -41,7 +43,7 @@ class BudgetItem(Base):
 class BudgetLedger(Base):
     __tablename__ = "budget_ledger"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     budget_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("budget_item.id"), nullable=False)
     biz_type: Mapped[str] = mapped_column(String(32), nullable=False)  # FREEZE / UNFREEZE / CONSUME / REVERSAL
@@ -57,7 +59,7 @@ class BudgetLedger(Base):
 class PurchaseRequest(Base):
     __tablename__ = "purchase_request"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     budget_item_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -75,7 +77,7 @@ class PurchaseRequest(Base):
 class PurchaseQuote(Base):
     __tablename__ = "purchase_quote"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     purchase_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("purchase_request.id"), nullable=False)
     supplier_name: Mapped[str] = mapped_column(String(255), nullable=False)
     quote_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
@@ -86,7 +88,7 @@ class PurchaseQuote(Base):
 class Reimbursement(Base):
     __tablename__ = "reimbursement"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     budget_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("budget_item.id"), nullable=False)
     purchase_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

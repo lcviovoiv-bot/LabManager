@@ -17,6 +17,7 @@ from app.services.approval_service import ApprovalService
 from app.services.budget_service import q2
 from app.utils.cas_validator import is_valid_cas
 from app.utils.label_generator import render_batch_label_svg
+from app.utils.time_util import today_business_date
 
 
 class StockService:
@@ -73,7 +74,7 @@ class StockService:
 
     @staticmethod
     def list_materials(db: Session, group_id: int) -> list[dict[str, Any]]:
-        today = date.today()
+        today = today_business_date()
         mats = db.execute(
             select(Material).where(Material.group_id == group_id).order_by(Material.id.asc())
         ).scalars().all()
@@ -127,7 +128,7 @@ class StockService:
         if qty <= Decimal("0.00"):
             raise AppError(400, 40001, "入库数量必须大于 0")
 
-        today = date.today()
+        today = today_business_date()
         actual_in_date = in_date or today
         if in_date is not None and in_date > expire_date:
             raise AppError(400, 40001, "入库日期不能晚于有效期截止日")
@@ -137,7 +138,7 @@ class StockService:
         code = (
             batch_code.strip()
             if batch_code and batch_code.strip()
-            else f"LM-B{material_id}-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(2).upper()}"
+            else f"LM-B{material_id}-{today_business_date().strftime('%Y%m%d')}-{secrets.token_hex(2).upper()}"
         )
         batch = StockBatch(
             group_id=group_id,
@@ -177,7 +178,7 @@ class StockService:
         material_id: int | None = None,
         only_available: bool = False,
     ) -> list[dict[str, Any]]:
-        today = date.today()
+        today = today_business_date()
         # Lazily mark newly expired batches as status=3 so reports and lists agree
         expired_update = (
             update(StockBatch)
@@ -358,7 +359,7 @@ class StockService:
         if is_controlled and source == "PROGRESS_REPORT":
             raise AppError(400, 40001, f"管控试剂【{mat.name}】禁止通过周报自动扣减，请走即时扫码领用审批通道")
 
-        today = date.today()
+        today = today_business_date()
         batches = db.execute(
             select(StockBatch)
             .where(
@@ -581,7 +582,7 @@ class StockService:
         if do_deduct:
             # Replenish book stock by deducting from remaining non-expired batches of this material;
             # only deduct what is actually available (rest remains accounted via write-off audit).
-            today = date.today()
+            today = today_business_date()
             batches = db.execute(
                 select(StockBatch)
                 .where(

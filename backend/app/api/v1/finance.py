@@ -404,6 +404,17 @@ def reject_reimbursement(
     return ok(data)
 
 
+@router.post("/reimbursements/{reimb_id}/cancel", dependencies=[Depends(require_writable_license)])
+def cancel_reimbursement(
+    reimb_id: int,
+    req: RejectReimbursementRequest = RejectReimbursementRequest(),
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    data = FinanceService.cancel_reimbursement(db, ctx.group_id, reimb_id, ctx.user.user_id, req.reason)
+    return ok(data)
+
+
 @router.post("/reimbursements/{reimb_id}/mark-paid", dependencies=[Depends(require_writable_license)])
 def mark_reimbursement_paid(
     reimb_id: int,

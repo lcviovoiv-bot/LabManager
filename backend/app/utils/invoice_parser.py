@@ -75,11 +75,18 @@ def parse_invoice_ofd_bytes(data: bytes) -> Dict[str, Any]:
                 continue
             if info.file_size > _MAX_OFD_XML_ENTRY_BYTES:
                 raise ValueError("OFD 内部 XML 体积异常，已触发安全拦截")
-            total_read += info.file_size
+            with zf.open(info, "r") as fp:
+                raw_xml = fp.read(_MAX_OFD_XML_ENTRY_BYTES + 1)
+            if len(raw_xml) > _MAX_OFD_XML_ENTRY_BYTES:
+                raise ValueError("OFD 内部 XML 实际解压体积超限，已触发安全拦截")
+            total_read += len(raw_xml)
             if total_read > _MAX_OFD_XML_TOTAL_BYTES:
                 raise ValueError("OFD 解压总大小超过安全上限，已拒绝解析")
+            upper_xml = raw_xml.upper()
+            if b"<!DOCTYPE" in upper_xml or b"<!ENTITY" in upper_xml:
+                raise ValueError("OFD XML 包含非法 DTD/ENTITY 声明，已触发 XXE 安全拦截")
             try:
-                root = ET.fromstring(zf.read(info.filename))
+                root = ET.fromstring(raw_xml)
             except ET.ParseError:
                 continue
             for elem in root.iter():

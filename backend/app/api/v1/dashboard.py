@@ -30,6 +30,7 @@ from app.services.approval_service import ApprovalService
 from app.services.finance_service import FinanceService
 from app.services.purchase_service import PurchaseService
 from app.utils.csv_safe import sanitize_csv_row
+from app.utils.time_util import today_business_date
 
 router = APIRouter(tags=["Dashboard & Archive"])
 
@@ -44,7 +45,7 @@ def dashboard_summary(
     db: Session = Depends(get_db),
 ):
     gid = ctx.group_id
-    today = date.today()
+    today = today_business_date()
     pending_approvals: list[dict] = []
 
     # Management/approver roles only see OTHER applicants' pending items (never expose others' amounts to MEMBERs,
@@ -132,17 +133,20 @@ def dashboard_summary(
     )
 
     mat_rows = db.execute(select(Material).where(Material.group_id == gid)).scalars().all()
+    rem_rows = db.execute(
+        select(StockBatch.material_id, func.coalesce(func.sum(StockBatch.remaining_qty), 0))
+        .where(
+            StockBatch.group_id == gid,
+            StockBatch.status == 1,
+            StockBatch.expire_date >= today,
+        )
+        .group_by(StockBatch.material_id)
+    ).all()
+    rem_map = {int(mid): Decimal(str(total or 0)) for mid, total in rem_rows}
     low_stock_alerts: list[dict] = []
     for m in mat_rows:
-        rem = db.execute(
-            select(func.coalesce(func.sum(StockBatch.remaining_qty), 0)).where(
-                StockBatch.group_id == gid,
-                StockBatch.material_id == m.id,
-                StockBatch.status == 1,
-                StockBatch.expire_date >= today,
-            )
-        ).scalar_one()
-        if Decimal(str(rem)) < Decimal(str(m.safety_stock or 0)):
+        rem = rem_map.get(m.id, Decimal("0"))
+        if rem < Decimal(str(m.safety_stock or 0)):
             low_stock_alerts.append(
                 {
                     "materialId": m.id,

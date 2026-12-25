@@ -8,11 +8,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
+BIGINT_PK = BigInteger().with_variant(Integer(), "sqlite")
+
 
 class Material(Base):
     __tablename__ = "material"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     alias: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -30,7 +32,7 @@ class StockBatch(Base):
     __tablename__ = "stock_batch"
     __table_args__ = (UniqueConstraint("group_id", "batch_code", name="uk_group_batch_code"),)
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     material_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("material.id"), nullable=False)
     batch_code: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -46,7 +48,7 @@ class StockBatch(Base):
 class StockUsage(Base):
     __tablename__ = "stock_usage"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     material_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     batch_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -61,7 +63,7 @@ class StockUsage(Base):
 class Project(Base):
     __tablename__ = "project"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_code: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -78,7 +80,7 @@ class Project(Base):
 class ExperimentData(Base):
     __tablename__ = "experiment_data"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     batch_label: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -96,7 +98,7 @@ class ProgressReport(Base):
         UniqueConstraint("project_id", "author_id", "period", name="uk_progress_project_author_period"),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     author_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -111,7 +113,7 @@ class ProgressReport(Base):
 class ProjectHandover(Base):
     __tablename__ = "project_handover"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     from_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -124,7 +126,7 @@ class ProjectHandover(Base):
 class Notification(Base):
     __tablename__ = "notification"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     category: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -137,7 +139,7 @@ class Notification(Base):
 class Reservation(Base):
     __tablename__ = "reservation"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     instrument_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -153,7 +155,7 @@ class StockIdempotency(Base):
     __tablename__ = "stock_idempotency"
     __table_args__ = (UniqueConstraint("group_id", "idempotency_key", name="uk_stock_idem_group_key"),)
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
     result_json: Mapped[str] = mapped_column(Text, nullable=False)

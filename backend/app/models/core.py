@@ -7,11 +7,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
+BIGINT_PK = BigInteger().with_variant(Integer(), "sqlite")
+
 
 class SysGroup(Base):
     __tablename__ = "sys_group"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     pi_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -23,7 +25,7 @@ class SysGroup(Base):
 class SysUser(Base):
     __tablename__ = "sys_user"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(100), nullable=False)
     real_name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -38,7 +40,7 @@ class SysUser(Base):
 class SysRole(Base):
     __tablename__ = "sys_role"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     role_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     role_name: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -47,7 +49,7 @@ class SysRole(Base):
 class SysGroupMember(Base):
     __tablename__ = "sys_group_member"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     role_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -59,7 +61,7 @@ class SysGroupMember(Base):
 class SysLicense(Base):
     __tablename__ = "sys_license"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     instance_name: Mapped[str] = mapped_column(String(128), nullable=False)
     license_payload: Mapped[str] = mapped_column(Text, nullable=False)
     signature: Mapped[str] = mapped_column(Text, nullable=False)
@@ -78,7 +80,7 @@ class SysLicense(Base):
 class SysAuditLog(Base):
     __tablename__ = "sys_audit_log"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     operator_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     action: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -92,7 +94,7 @@ class SysAuditLog(Base):
 class StudentProfile(Base):
     __tablename__ = "student_profile"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     student_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -104,7 +106,7 @@ class StudentProfile(Base):
 class Notice(Base):
     __tablename__ = "notice"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     title: Mapped[str] = mapped_column(String(128), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -116,7 +118,7 @@ class Notice(Base):
 class SysPermission(Base):
     __tablename__ = "sys_permission"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     perm_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     perm_name: Mapped[str] = mapped_column(String(128), nullable=False)
     module: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -132,7 +134,7 @@ class SysRolePermission(Base):
 class ApprovalFlow(Base):
     __tablename__ = "approval_flow"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     biz_type: Mapped[str] = mapped_column(String(32), nullable=False)
     flow_name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -143,7 +145,7 @@ class ApprovalFlow(Base):
 class ApprovalInstance(Base):
     __tablename__ = "approval_instance"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     biz_type: Mapped[str] = mapped_column(String(32), nullable=False)
     biz_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -156,7 +158,7 @@ class ApprovalInstance(Base):
 class ApprovalTask(Base):
     __tablename__ = "approval_task"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     instance_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("approval_instance.id"), nullable=False)
     step_order: Mapped[int] = mapped_column(Integer, nullable=False)
     approver_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -169,7 +171,7 @@ class ApprovalTask(Base):
 class LeaveRequest(Base):
     __tablename__ = "leave_request"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     applicant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     leave_type: Mapped[str] = mapped_column(String(32), nullable=False)

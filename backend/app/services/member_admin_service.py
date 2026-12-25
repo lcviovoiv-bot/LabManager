@@ -72,17 +72,25 @@ class AdminBootstrapService:
     @staticmethod
     def list_groups(db: Session) -> list[dict[str, Any]]:
         groups = db.execute(select(SysGroup).order_by(SysGroup.id.asc())).scalars().all()
+        if not groups:
+            return []
+        group_ids = [g.id for g in groups]
+        count_rows = db.execute(
+            select(SysGroupMember.group_id, func.count(SysGroupMember.id))
+            .where(SysGroupMember.group_id.in_(group_ids), SysGroupMember.status == 1)
+            .group_by(SysGroupMember.group_id)
+        ).all()
+        count_map = {int(gid): int(cnt or 0) for gid, cnt in count_rows}
+
+        pi_ids = [g.pi_user_id for g in groups if g.pi_user_id is not None]
+        pi_map: dict[int, SysUser] = {}
+        if pi_ids:
+            pi_users = db.execute(select(SysUser).where(SysUser.id.in_(pi_ids))).scalars().all()
+            pi_map = {u.id: u for u in pi_users}
+
         result = []
         for g in groups:
-            member_count = int(
-                db.execute(
-                    select(func.count(SysGroupMember.id)).where(
-                        SysGroupMember.group_id == g.id, SysGroupMember.status == 1
-                    )
-                ).scalar_one()
-                or 0
-            )
-            pi_user = db.get(SysUser, g.pi_user_id) if g.pi_user_id else None
+            pi_user = pi_map.get(g.pi_user_id) if g.pi_user_id else None
             result.append(
                 {
                     "id": g.id,
@@ -93,7 +101,7 @@ class AdminBootstrapService:
                     "piRealName": pi_user.real_name if pi_user else None,
                     "piUsername": pi_user.username if pi_user else None,
                     "status": g.status,
-                    "memberCount": member_count,
+                    "memberCount": count_map.get(g.id, 0),
                     "createdAt": g.created_at.isoformat() if g.created_at else None,
                 }
             )
@@ -192,14 +200,21 @@ class AdminBootstrapService:
     @staticmethod
     def list_users(db: Session) -> list[dict[str, Any]]:
         users = db.execute(select(SysUser).order_by(SysUser.id.asc())).scalars().all()
+        if not users:
+            return []
+        user_ids = [u.id for u in users]
+        mem_rows = db.execute(
+            select(SysGroupMember, SysGroup.name, SysRole.role_code)
+            .join(SysGroup, SysGroup.id == SysGroupMember.group_id)
+            .join(SysRole, SysRole.id == SysGroupMember.role_id)
+            .where(SysGroupMember.user_id.in_(user_ids), SysGroupMember.status == 1)
+        ).all()
+        mem_map: dict[int, list[dict[str, Any]]] = {}
+        for m, gn, rc in mem_rows:
+            mem_map.setdefault(m.user_id, []).append({"groupId": m.group_id, "groupName": gn, "roleCode": rc})
+
         result = []
         for u in users:
-            mems = db.execute(
-                select(SysGroupMember, SysGroup.name, SysRole.role_code)
-                .join(SysGroup, SysGroup.id == SysGroupMember.group_id)
-                .join(SysRole, SysRole.id == SysGroupMember.role_id)
-                .where(SysGroupMember.user_id == u.id, SysGroupMember.status == 1)
-            ).all()
             result.append(
                 {
                     "id": u.id,
@@ -209,7 +224,7 @@ class AdminBootstrapService:
                     "phone": u.phone,
                     "isSuperAdmin": bool(u.is_super_admin),
                     "status": u.status,
-                    "groups": [{"groupId": m.group_id, "groupName": gn, "roleCode": rc} for m, gn, rc in mems],
+                    "groups": mem_map.get(u.id, []),
                 }
             )
         return result
@@ -521,14 +536,16 @@ class LeaveService:
         return LeaveService._serialize(db, leave)
 
     @staticmethod
-    def _serialize(db: Session, lv: LeaveRequest) -> dict[str, Any]:
+    def _serialize(db: Session, lv: LeaveRequest, applicant_name: str | None = None) -> dict[str, Any]:
         from app.utils.time_util import iso_utc
 
-        applicant = db.get(SysUser, lv.applicant_id)
+        if applicant_name is None:
+            applicant = db.get(SysUser, lv.applicant_id)
+            applicant_name = applicant.real_name if applicant else ""
         return {
             "id": lv.id,
             "applicantId": lv.applicant_id,
-            "applicantName": applicant.real_name if applicant else "",
+            "applicantName": applicant_name,
             "leaveType": lv.leave_type,
             "startTime": iso_utc(lv.start_time),
             "endTime": iso_utc(lv.end_time),
@@ -543,7 +560,12 @@ class LeaveService:
         if user_id is not None:
             stmt = stmt.where(LeaveRequest.applicant_id == user_id)
         rows = db.execute(stmt.order_by(LeaveRequest.id.desc()).limit(200)).scalars().all()
-        return [LeaveService._serialize(db, r) for r in rows]
+        if not rows:
+            return []
+        applicant_ids = list({r.applicant_id for r in rows})
+        users = db.execute(select(SysUser).where(SysUser.id.in_(applicant_ids))).scalars().all()
+        name_map = {u.id: u.real_name for u in users}
+        return [LeaveService._serialize(db, r, applicant_name=name_map.get(r.applicant_id, "")) for r in rows]
 
     @staticmethod
     def review_leave(db: Session, group_id: int, leave_id: int, reviewer_id: int, approve: bool, reason: str = "") -> dict[str, Any]:

@@ -104,15 +104,16 @@ def get_tenant_context(
     if user.is_super_admin:
         raise AppError(403, 40301, "安全隔离策略：超级管理员禁止越权访问课题组内业务数据")
 
-    if not x_group_id or not x_group_id.isdigit():
+    if not x_group_id or not (x_group_id.isascii() and x_group_id.isdigit()):
         raise AppError(400, 40001, "缺少合法的课题组上下文请求头 X-Group-Id")
     group_id = int(x_group_id)
 
     path_group_id = request.path_params.get("group_id")
     if path_group_id is not None:
-        if not str(path_group_id).isdigit():
+        path_gid_str = str(path_group_id)
+        if not (path_gid_str.isascii() and path_gid_str.isdigit()):
             raise AppError(400, 40001, "非法的课题组路径参数 group_id")
-        if int(path_group_id) != group_id:
+        if int(path_gid_str) != group_id:
             raise AppError(403, 40301, "越权拦截：请求路径课题组与 X-Group-Id 上下文不一致")
 
     row = db.execute(

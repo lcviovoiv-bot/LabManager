@@ -51,6 +51,47 @@ def list_folders(
     return ok(FileService.list_folders(db, ctx.group_id))
 
 
+_BLOCKED_UPLOAD_EXTS = {
+    ".html", ".htm", ".xhtml", ".svg", ".svgz",
+    ".js", ".mjs", ".cjs", ".vbs",
+    ".exe", ".dll", ".msi", ".com", ".scr",
+    ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1",
+    ".php", ".phtml", ".jsp", ".jspx", ".asp", ".aspx",
+}
+_BLOCKED_UPLOAD_MIMES = {
+    "text/html", "application/xhtml+xml", "image/svg+xml",
+    "application/javascript", "text/javascript", "application/x-javascript",
+    "application/x-sh", "application/x-shellscript", "application/x-msdownload",
+    "application/x-php", "text/x-php",
+}
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+async def _read_upload_bounded(file: UploadFile, max_mb: int) -> bytes:
+    max_bytes = max_mb * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise AppError(400, 40001, f"文件体积超过 {max_mb}MB 上限")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _validate_upload_type(filename: str, content_type: str | None) -> None:
+    lower_name = (filename or "").strip().lower()
+    for ext in _BLOCKED_UPLOAD_EXTS:
+        if lower_name.endswith(ext):
+            raise AppError(400, 40001, f"安全策略拦截：禁止上传可执行或脚本类文件（{ext}）")
+    mime_base = (content_type or "").split(";", 1)[0].strip().lower()
+    if mime_base in _BLOCKED_UPLOAD_MIMES:
+        raise AppError(400, 40001, f"安全策略拦截：禁止上传该 MIME 类型文件（{mime_base}）")
+
+
 @router.post("/upload", dependencies=[Depends(require_writable_license)])
 async def upload_file(
     file: UploadFile = File(...),
@@ -58,13 +99,16 @@ async def upload_file(
     watermarkEnabled: bool = Form(default=True),
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ):
-    raw = await file.read()
+    fname = file.filename or "unnamed.bin"
+    _validate_upload_type(fname, file.content_type)
+    raw = await _read_upload_bounded(file, settings.MAX_UPLOAD_MB)
     data = FileService.upload_file(
         db=db,
         group_id=ctx.group_id,
         user_id=ctx.user.user_id,
-        filename=file.filename or "unnamed.bin",
+        filename=fname,
         mime_type=file.content_type,
         raw_bytes=raw,
         folder_id=folderId,

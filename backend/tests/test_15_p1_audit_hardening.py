@@ -273,9 +273,19 @@ def test_p1_6_file_xss_headers_and_path_traversal_guard(test_env):
     pi = login_as(client, "pi_alpha", "PiAlpha#2026!")
     pi_h = {"Authorization": f"Bearer {pi['accessToken']}", "X-Group-Id": str(ids["g1_id"])}
 
-    up = client.post(
+    # S3 hardening: active web/script uploads are now blocked at upload time (40001)
+    up_html = client.post(
         "/api/v1/files/upload",
         files={"file": ("poc.html", b"<script>alert(1)</script>", "text/html")},
+        headers=pi_h,
+    )
+    assert up_html.status_code == 400
+    assert up_html.json()["code"] == 40001
+
+    # Safe upload still returns nosniff + sandbox security headers on download
+    up = client.post(
+        "/api/v1/files/upload",
+        files={"file": ("report.bin", b"binary payload", "application/octet-stream")},
         headers=pi_h,
     )
     assert up.status_code == 200
