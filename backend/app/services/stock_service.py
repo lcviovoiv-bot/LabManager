@@ -448,21 +448,21 @@ class StockService:
                 fresh_b = db.execute(fresh_stmt).scalar_one_or_none()
                 if fresh_b is None or fresh_b.status != 1 or q2(fresh_b.remaining_qty) <= Decimal("0.00"):
                     break
-                take = min(q2(fresh_b.remaining_qty), remaining_need)
+                cur_rem = q2(fresh_b.remaining_qty)
+                take = min(cur_rem, remaining_need)
+                new_rem = q2(cur_rem - take)
+                new_status = 2 if new_rem <= Decimal("0.00") else 1
                 res = db.execute(
                     update(StockBatch)
                     .where(
                         StockBatch.id == fresh_b.id,
                         StockBatch.group_id == group_id,
                         StockBatch.status == 1,
-                        StockBatch.remaining_qty >= take,
+                        StockBatch.remaining_qty == cur_rem,
                     )
                     .values(
-                        status=case(
-                            (StockBatch.remaining_qty <= take, 2),
-                            else_=1,
-                        ),
-                        remaining_qty=StockBatch.remaining_qty - take,
+                        remaining_qty=new_rem,
+                        status=new_status,
                     )
                 )
                 if res.rowcount == 1:
@@ -610,13 +610,16 @@ class StockService:
             for b in batches:
                 if need <= Decimal("0.00"):
                     break
-                take = min(q2(b.remaining_qty), need)
+                cur_rem = q2(b.remaining_qty)
+                take = min(cur_rem, need)
+                new_rem = q2(cur_rem - take)
+                new_status = 2 if new_rem <= Decimal("0.00") else 1
                 res = db.execute(
                     update(StockBatch)
-                    .where(StockBatch.id == b.id, StockBatch.remaining_qty >= take)
+                    .where(StockBatch.id == b.id, StockBatch.remaining_qty == cur_rem)
                     .values(
-                        status=case((StockBatch.remaining_qty <= take, 2), else_=1),
-                        remaining_qty=StockBatch.remaining_qty - take,
+                        remaining_qty=new_rem,
+                        status=new_status,
                     )
                 )
                 if res.rowcount == 1:

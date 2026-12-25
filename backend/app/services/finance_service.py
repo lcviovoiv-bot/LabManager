@@ -695,20 +695,21 @@ class FinanceService:
             raise AppError(400, 40001, f"冲正金额必须在 (0, {remaining_reversible}] 范围内")
 
         now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        cur_rev = q2(reimb.reversed_amount or Decimal("0.00"))
+        new_rev = q2(cur_rev + amt)
+        new_status = "REVERSED" if new_rev >= q2(reimb.amount) else reimb.status
         claim = db.execute(
             update(Reimbursement)
             .where(
                 Reimbursement.id == reimb.id,
                 Reimbursement.group_id == group_id,
                 Reimbursement.status.in_(("APPROVED", "PAID_BY_SCHOOL")),
+                Reimbursement.reversed_amount == cur_rev,
                 (Reimbursement.amount - Reimbursement.reversed_amount) >= amt,
             )
             .values(
-                status=case(
-                    (Reimbursement.reversed_amount + amt >= Reimbursement.amount, "REVERSED"),
-                    else_=Reimbursement.status,
-                ),
-                reversed_amount=Reimbursement.reversed_amount + amt,
+                reversed_amount=new_rev,
+                status=new_status,
                 updated_at=now_naive,
             )
         )
