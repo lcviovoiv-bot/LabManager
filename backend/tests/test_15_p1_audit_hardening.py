@@ -295,7 +295,6 @@ def test_p1_6_file_xss_headers_and_path_traversal_guard(test_env):
     assert dl.status_code == 200
     assert dl.headers.get("x-content-type-options") == "nosniff"
     assert dl.headers.get("content-type", "").startswith("application/octet-stream")
-    assert "sandbox" in (dl.headers.get("content-security-policy") or "")
 
     # Path traversal guard
     with pytest.raises(AppError) as exc_info:

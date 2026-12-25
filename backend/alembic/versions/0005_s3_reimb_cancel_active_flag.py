@@ -1,4 +1,4 @@
-"""S3 release hardening 0005: include CANCELLED in reimbursement.active_flag generated column on MySQL.
+"""S3 release hardening 0005: include CANCELLED in reimbursement active invoice uniqueness (MySQL + SQLite).
 
 Revision ID: 0005_s3_reimb_cancel_flag
 Revises: 0004_p0_hardening
@@ -25,6 +25,15 @@ def upgrade() -> None:
                 "COMMENT '仅有效/在途单参与唯一防重'"
             )
         )
+    elif bind.dialect.name == "sqlite":
+        op.execute(sa.text("DROP INDEX IF EXISTS `reimbursement_uk_active_invoice_no`"))
+        op.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS `reimbursement_uk_active_invoice_no` "
+                "ON `reimbursement` (`invoice_no`) "
+                "WHERE status NOT IN ('REJECTED', 'REVERSED', 'CANCELLED')"
+            )
+        )
 
 
 def downgrade() -> None:
@@ -35,5 +44,13 @@ def downgrade() -> None:
                 "ALTER TABLE reimbursement MODIFY COLUMN active_flag TINYINT "
                 "GENERATED ALWAYS AS (IF(status IN ('REJECTED', 'REVERSED'), NULL, 1)) STORED "
                 "COMMENT '仅有效/在途单参与唯一防重'"
+            )
+        )
+    elif bind.dialect.name == "sqlite":
+        op.execute(sa.text("DROP INDEX IF EXISTS `reimbursement_uk_active_invoice_no`"))
+        op.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS `reimbursement_uk_active_invoice_no` "
+                "ON `reimbursement` (`invoice_no`, `active_flag`)"
             )
         )

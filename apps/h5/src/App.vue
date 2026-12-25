@@ -340,8 +340,8 @@ async function doLogout() {
 
 function onGroupChange() {
   localStorage.setItem('lm_current_group_id', String(currentGroupId.value))
-  voucher.budgetItemId = null
-  voucher.purchaseId = null
+  voucher.budgetItemId = 0
+  voucher.purchaseId = 0
   voucher.invoiceNo = ''
   voucher.invoiceDate = ''
   voucher.sellerName = ''

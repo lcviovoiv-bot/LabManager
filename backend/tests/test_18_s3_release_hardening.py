@@ -19,16 +19,27 @@ def _auth_headers(token: str, group_id: int | str | None = None) -> dict[str, st
 
 
 def test_s3_1_unicode_group_id_rejected_as_400(test_env):
+    from types import SimpleNamespace
+    from app.api.deps import AuthUser, get_tenant_context
+    from app.core.exceptions import AppError
+
     install_active_license(test_env)
     client = test_env["client"]
+    g1 = test_env["ids"]["g1_id"]
     pi_tok = login_as(client, "pi_alpha", "PiAlpha#2026!")["accessToken"]
 
-    # Unicode superscript '²' has str.isdigit() == True in Python 3, must return 400 (not 500)
-    r = client.get("/api/v1/dashboard/summary", headers=_auth_headers(pi_tok, "²"))
-    assert r.status_code == 400, r.text
-    body = r.json()
-    assert body["code"] == 40001
-    assert isinstance(body.get("timestamp"), int)
+    # 1. Direct unit check: Unicode superscript '²' in X-Group-Id must raise 400 (not ValueError 500)
+    fake_user = AuthUser(user_id=2, username="pi_alpha", real_name="王教授", is_super_admin=False, token_version=1, jti="j")
+    fake_req = SimpleNamespace(path_params={})
+    with pytest.raises(AppError) as exc_info:
+        get_tenant_context(request=fake_req, x_group_id="²", user=fake_user, db=None)  # type: ignore[arg-type]
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == 40001
+
+    # 2. HTTP check: URL-encoded Unicode superscript '²' in path_group_id must return 400/422 (not 500)
+    r = client.get("/api/v1/groups/%C2%B2/members", headers=_auth_headers(pi_tok, g1))
+    assert r.status_code in (400, 422), r.text
+    assert isinstance(r.json().get("timestamp"), int)
 
 
 def test_s3_2_reimbursement_cancel_releases_invoice_no(test_env):
