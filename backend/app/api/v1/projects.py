@@ -201,6 +201,10 @@ def list_handovers(
     return ok(ProjectService.list_handovers(db, ctx.group_id, project_id=projectId))
 
 
+class RejectHandoverRequest(BaseModel):
+    reason: str = Field(default="", max_length=512)
+
+
 @router.post("/project-handovers/{handover_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_handover(
     handover_id: int,
@@ -208,6 +212,21 @@ def approve_handover(
     db: Session = Depends(get_db),
 ):
     return ok(ProjectService.approve_handover(db, ctx.group_id, handover_id, ctx.user.user_id))
+
+
+@router.post("/project-handovers/{handover_id}/reject", dependencies=[Depends(require_writable_license)])
+def reject_handover(
+    handover_id: int,
+    req: RejectHandoverRequest | None = None,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        ProjectService.reject_handover(
+            db, ctx.group_id, handover_id, ctx.user.user_id, reason=(req.reason if req else "")
+        ),
+        message="交接单已驳回",
+    )
 
 
 @router.post("/project-handovers/{handover_id}/cancel", dependencies=[Depends(require_writable_license)])

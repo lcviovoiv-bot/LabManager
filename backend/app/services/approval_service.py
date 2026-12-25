@@ -24,6 +24,20 @@ _DEFAULT_NODES: dict[str, list[dict[str, Any]]] = {
 
 _BIZ_TYPES = ("PURCHASE", "REIMBURSEMENT", "LEAVE", "RESERVATION", "HANDOVER", "STOCK_CLAIM")
 _ALLOWED_APPROVER_ROLES = {"PI", "GROUP_ADMIN", "FINANCE_ADMIN"}
+_ALLOWED_APPROVER_ROLES_BY_BIZ: dict[str, set[str]] = {
+    "PURCHASE": {"PI", "GROUP_ADMIN", "FINANCE_ADMIN"},
+    "REIMBURSEMENT": {"PI", "GROUP_ADMIN", "FINANCE_ADMIN"},
+    "LEAVE": {"PI", "GROUP_ADMIN"},
+    "RESERVATION": {"PI", "GROUP_ADMIN"},
+    "HANDOVER": {"PI", "GROUP_ADMIN"},
+    "STOCK_CLAIM": {"PI", "GROUP_ADMIN"},
+}
+
+
+def _allowed_roles_for(biz_type: str | None) -> set[str]:
+    if not biz_type:
+        return _ALLOWED_APPROVER_ROLES
+    return _ALLOWED_APPROVER_ROLES_BY_BIZ.get(biz_type.strip().upper(), {"PI", "GROUP_ADMIN"})
 
 
 def _now_naive() -> datetime:
@@ -40,11 +54,12 @@ class ApprovalService:
     """
 
     @staticmethod
-    def _normalize_nodes(raw_nodes: Any) -> list[dict[str, Any]]:
+    def _normalize_nodes(raw_nodes: Any, biz_type: str | None = None) -> list[dict[str, Any]]:
         if isinstance(raw_nodes, dict):
             raw_nodes = raw_nodes.get("nodes", [])
         if not isinstance(raw_nodes, list):
             raise AppError(400, 40001, "审批流节点必须是数组（或含 nodes 数组的对象）")
+        allowed_roles = _allowed_roles_for(biz_type)
         nodes: list[dict[str, Any]] = []
         for idx, n in enumerate(raw_nodes):
             if not isinstance(n, dict):
@@ -59,12 +74,12 @@ class ApprovalService:
             if n.get("skipSelf") is False:
                 raise AppError(400, 40001, "安全策略禁止关闭 skipSelf，严禁配置允许自审的审批节点")
             norm_roles = [str(r).strip().upper() for r in role_codes]
-            invalid_roles = [r for r in norm_roles if r not in _ALLOWED_APPROVER_ROLES]
+            invalid_roles = [r for r in norm_roles if r not in allowed_roles]
             if invalid_roles:
                 raise AppError(
                     400,
                     40001,
-                    f"审批节点角色非法：{', '.join(invalid_roles)}（仅允许 {', '.join(sorted(_ALLOWED_APPROVER_ROLES))}）",
+                    f"审批节点角色非法：{', '.join(invalid_roles)}（当前业务仅允许 {', '.join(sorted(allowed_roles))}）",
                 )
             nodes.append(
                 {
@@ -93,7 +108,7 @@ class ApprovalService:
             return _DEFAULT_NODES.get(bt, _DEFAULT_NODES["PURCHASE"])
         try:
             parsed = json.loads(flow.nodes_json)
-            return ApprovalService._normalize_nodes(parsed)
+            return ApprovalService._normalize_nodes(parsed, biz_type=bt)
         except AppError:
             return _DEFAULT_NODES.get(bt, _DEFAULT_NODES["PURCHASE"])
         except Exception:
@@ -104,7 +119,8 @@ class ApprovalService:
         bt = biz_type.strip().upper()
         if bt not in _BIZ_TYPES:
             raise AppError(400, 40001, f"业务类型仅支持 {', '.join(_BIZ_TYPES)}")
-        norm_nodes = ApprovalService._normalize_nodes(nodes)
+        allowed_roles = _allowed_roles_for(bt)
+        norm_nodes = ApprovalService._normalize_nodes(nodes, biz_type=bt)
         explicit_ids = {uid for node in norm_nodes for uid in node.get("approverIds", [])}
         if explicit_ids:
             eligible_rows = db.execute(
@@ -122,8 +138,8 @@ class ApprovalService:
             for uid in sorted(explicit_ids):
                 if uid not in eligible_map:
                     raise AppError(400, 40001, f"指定审批人（用户 #{uid}）不是本课题组在组活跃成员")
-                if eligible_map[uid] not in _ALLOWED_APPROVER_ROLES:
-                    raise AppError(400, 40001, f"指定审批人（用户 #{uid}）不具备审批角色权限")
+                if eligible_map[uid] not in allowed_roles:
+                    raise AppError(400, 40001, f"指定审批人（用户 #{uid}）不具备当前业务的审批角色权限")
         db.execute(
             update(ApprovalFlow)
             .where(ApprovalFlow.group_id == group_id, ApprovalFlow.biz_type == bt)
@@ -151,9 +167,9 @@ class ApprovalService:
             f = by_biz.get(bt)
             if f is not None:
                 try:
-                    nodes = ApprovalService._normalize_nodes(json.loads(f.nodes_json))
+                    nodes = ApprovalService._normalize_nodes(json.loads(f.nodes_json), biz_type=bt)
                 except Exception:
-                    nodes = ApprovalService._normalize_nodes(_DEFAULT_NODES.get(bt, []))
+                    nodes = ApprovalService._normalize_nodes(_DEFAULT_NODES.get(bt, []), biz_type=bt)
                 result.append({"id": f.id, "bizType": bt, "flowName": f.flow_name, "nodes": nodes, "isDefault": False})
             else:
                 result.append(
@@ -177,6 +193,7 @@ class ApprovalService:
         amount: Decimal = Decimal("0"),
     ) -> ApprovalInstance:
         bt = biz_type.strip().upper()
+        allowed_roles = _allowed_roles_for(bt)
         existing = db.execute(
             select(ApprovalInstance)
             .where(
@@ -211,11 +228,11 @@ class ApprovalService:
                 continue
             role_set = set(node.get("roleCodes") or [])
             candidates = {
-                uid for uid, rcode in uid_roles.items() if rcode in role_set
+                uid for uid, rcode in uid_roles.items() if rcode in role_set and rcode in allowed_roles
             }
             explicit = set(node.get("approverIds") or [])
             if explicit:
-                candidates = {uid for uid in explicit if uid in uid_roles}
+                candidates = {uid for uid in explicit if uid in uid_roles and uid_roles[uid] in allowed_roles}
             if node.get("skipSelf", True):
                 candidates.discard(applicant_id)
             sorted_uids = sorted(candidates)
@@ -228,12 +245,12 @@ class ApprovalService:
             planned_steps.append((sorted_uids, bool(node.get("isDelegated", False))))
 
         if not planned_steps:
-            # Fallback: all non-applicant PI / GROUP_ADMIN / FINANCE_ADMIN active members
+            # Fallback: all non-applicant active members whose role is allowed for this biz_type
             fallback_uids = sorted(
-                uid for uid, rcode in uid_roles.items() if uid != applicant_id and rcode in ("PI", "GROUP_ADMIN", "FINANCE_ADMIN")
+                uid for uid, rcode in uid_roles.items() if uid != applicant_id and rcode in allowed_roles
             )
             if not fallback_uids:
-                raise AppError(409, 40901, "课题组内除申请人外无可用审批人（需配置其他 PI / 管理员 / 财务管理员后再提交）")
+                raise AppError(409, 40901, "课题组内除申请人外无可用审批人（需配置具备对应审批角色的其他成员后再提交）")
             planned_steps = [(fallback_uids, False)]
 
         instance = ApprovalInstance(
@@ -280,7 +297,8 @@ class ApprovalService:
         cur_step: int,
         cur_tasks: list[ApprovalTask],
     ) -> list[ApprovalTask]:
-        """If all assignees of the current step departed or lost approval roles, escalate to active PI/GROUP_ADMIN."""
+        """If all assignees of the current step departed or lost approval roles, escalate to active allowed roles."""
+        allowed_roles = _allowed_roles_for(instance.biz_type)
         member_rows = db.execute(
             select(SysGroupMember.user_id, SysRole.role_code)
             .join(SysRole, SysRole.id == SysGroupMember.role_id)
@@ -296,14 +314,13 @@ class ApprovalService:
             t
             for t in cur_tasks
             if t.approver_id != instance.applicant_id
-            and active_roles.get(t.approver_id) in _ALLOWED_APPROVER_ROLES
+            and active_roles.get(t.approver_id) in allowed_roles
         ]
         if valid_tasks:
             return valid_tasks
 
-        fallback_roles = _ALLOWED_APPROVER_ROLES if instance.biz_type in ("PURCHASE", "REIMBURSEMENT") else {"PI", "GROUP_ADMIN"}
         fallback_uids = sorted(
-            uid for uid, rcode in active_roles.items() if uid != instance.applicant_id and rcode in fallback_roles
+            uid for uid, rcode in active_roles.items() if uid != instance.applicant_id and rcode in allowed_roles
         )
         if not fallback_uids:
             return cur_tasks

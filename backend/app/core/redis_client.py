@@ -105,14 +105,20 @@ class RedisStore:
             return None
 
     def check_login_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
-        """Return True if login attempt is allowed; increments failure counter. Fail-open on Redis outage."""
+        """Return True if login attempt is allowed; increments failure counter with fixed-window TTL. Fail-open on Redis outage."""
         rkey = f"login:fail:{key}"
+        script = (
+            "local c = redis.call('INCR', KEYS[1]); "
+            "if c == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1])); end; "
+            "return c"
+        )
         try:
-            pipe = self._client.pipeline()
-            pipe.incr(rkey)
-            pipe.expire(rkey, window_seconds)
-            results = pipe.execute()
-            count = int(results[0])
+            try:
+                count = int(self._client.eval(script, 1, rkey, str(window_seconds)))
+            except (AttributeError, NotImplementedError, redis.exceptions.ResponseError):
+                count = int(self._client.incr(rkey))
+                if count == 1:
+                    self._client.expire(rkey, window_seconds)
             return count <= limit
         except Exception as exc:
             logger.warning("Redis unavailable during login rate limit check: %s", exc)

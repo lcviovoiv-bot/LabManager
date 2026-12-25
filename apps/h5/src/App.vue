@@ -346,6 +346,7 @@ async function onCaptureVoucher(e: Event) {
     const res: any = await http.post('/reimbursements/parse-voucher', fd)
     const d = res.data || {}
     voucher.invoiceNo = d.invoiceNo || ''
+    voucher.invoiceDate = d.date || ''
     voucher.sellerName = d.sellerName || ''
     voucher.amount = d.amount ? String(d.amount) : ''
     voucher.sourceChannel = d.channel || 'EINVOICE'

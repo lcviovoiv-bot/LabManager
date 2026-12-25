@@ -12,14 +12,14 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY backend /app/backend
 COPY db /app/db
 
-RUN addgroup --system labmanager && adduser --system --ingroup labmanager labmanager \
+RUN groupadd -g 10001 -r labmanager && useradd -u 10001 -g 10001 -r -s /sbin/nologin labmanager \
     && mkdir -p /var/lib/labmanager/license /var/lib/labmanager/files \
-    && chown -R labmanager:labmanager /app /var/lib/labmanager
+    && chown -R 10001:10001 /app /var/lib/labmanager
 
-USER labmanager
+USER 10001:10001
 
 WORKDIR /app/backend
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && python -m app.core.seed && uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head && python -m app.core.seed && exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"]

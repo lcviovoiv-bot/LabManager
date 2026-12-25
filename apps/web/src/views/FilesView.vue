@@ -113,7 +113,7 @@
           style="pointer-events: none; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center"
         >
           <span
-            style="transform: rotate(-24deg); font-size: 20px; font-weight: 700; color: rgba(15, 23, 42, 0.16); white-space: nowrap; user-select: none"
+            style="transform: rotate(-24deg); font-size: 20px; font-weight: 700; color: var(--lm-text-primary); opacity: 0.16; white-space: nowrap; user-select: none"
           >{{ previewData.watermarkText }}</span>
         </div>
       </div>

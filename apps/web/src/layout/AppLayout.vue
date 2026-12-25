@@ -31,6 +31,25 @@
         </router-link>
       </div>
 
+      <div v-if="!session.superAdmin" class="lm-sidebar-group-switcher">
+        <label for="lm-sidebar-group-select" class="lm-sidebar-group-label">当前课题组</label>
+        <el-select
+          id="lm-sidebar-group-select"
+          v-model="selectedGroupId"
+          placeholder="选择课题组"
+          size="small"
+          style="width: 100%"
+          @change="onGroupChange"
+        >
+          <el-option
+            v-for="g in session.groups"
+            :key="g.groupId"
+            :label="`${g.groupName} (${g.roleName || roleLabelMap[g.roleCode] || g.roleCode})`"
+            :value="g.groupId"
+          />
+        </el-select>
+      </div>
+
       <nav class="lm-nav" aria-label="主导航">
         <section v-for="group in navGroups" :key="group.label" class="lm-nav-group">
           <div v-show="!sidebarCollapsed || mobileDrawerOpen" class="lm-nav-label">
@@ -231,7 +250,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getErrorMessage, http } from '../api/http'
@@ -410,6 +429,7 @@ watch(
   () => session.currentGroupId,
   (val) => {
     selectedGroupId.value = val
+    void loadUnread()
   }
 )
 
@@ -423,7 +443,12 @@ async function loadUnread() {
   }
 }
 
+function onNotificationsUpdated() {
+  void loadUnread()
+}
+
 onMounted(async () => {
+  window.addEventListener('lm:notifications-updated', onNotificationsUpdated)
   session.bindLicenseInterceptor()
   if (!session.superAdmin && session.groups.length === 0) {
     try {
@@ -435,6 +460,10 @@ onMounted(async () => {
   }
   await session.refreshLicenseStatus()
   await loadUnread()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('lm:notifications-updated', onNotificationsUpdated)
 })
 
 function onGroupChange(val: number) {
@@ -799,7 +828,7 @@ async function onLogout() {
   min-width: 18px;
   padding: 0 4px;
   border-radius: 999px;
-  background-color: var(--lm-danger);
+  background-color: #dc2626;
   color: #ffffff;
   font-size: 0.75rem;
   font-weight: 600;
@@ -975,9 +1004,27 @@ async function onLogout() {
   }
 }
 
+.lm-sidebar-group-switcher {
+  display: none;
+}
+
 @media (max-width: 640px) {
   .lm-group-switcher {
     display: none;
+  }
+
+  .lm-sidebar-group-switcher {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--lm-border-subtle);
+  }
+
+  .lm-sidebar-group-label {
+    font-size: var(--lm-text-sm);
+    font-weight: 600;
+    color: var(--lm-text-muted);
   }
 
   .lm-topbar-title {

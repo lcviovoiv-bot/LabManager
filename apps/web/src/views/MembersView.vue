@@ -8,7 +8,7 @@
             <el-button v-if="session.canManageMember" type="primary" size="small" :disabled="session.licenseReadOnly" @click="openAddMember">
               新增 / 邀请成员
             </el-button>
-            <el-button size="small" :disabled="session.licenseReadOnly" @click="noticeDialog = true">发布组内公告</el-button>
+            <el-button v-if="session.canManageMember" size="small" :disabled="session.licenseReadOnly" @click="noticeDialog = true">发布组内公告</el-button>
             <el-button v-if="session.canManageMember" size="small" @click="exportAttendance">导出成员 CSV</el-button>
           </div>
         </div>

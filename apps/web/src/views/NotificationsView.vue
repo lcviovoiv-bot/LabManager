@@ -23,7 +23,7 @@
         <el-table-column prop="createdAt" label="时间" width="170" />
         <el-table-column label="操作" width="100">
           <template #default="{ row }">
-            <el-button v-if="!row.isRead" type="primary" link size="small" @click="markRead(row.id)">标记已读</el-button>
+            <el-button v-if="!row.isRead" type="primary" link size="small" :disabled="session.licenseReadOnly" @click="markRead(row.id)">标记已读</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -53,6 +53,7 @@ async function load() {
 async function markRead(id: number) {
   try {
     await http.post(`/notifications/${id}/read`)
+    window.dispatchEvent(new CustomEvent('lm:notifications-updated'))
     await load()
   } catch (err) {
     ElMessage.error(getErrorMessage(err, '操作失败'))
@@ -63,6 +64,7 @@ async function markAllRead() {
   try {
     await http.post('/notifications/read-all')
     ElMessage.success('全部通知已标记为已读')
+    window.dispatchEvent(new CustomEvent('lm:notifications-updated'))
     await load()
   } catch (err) {
     ElMessage.error(getErrorMessage(err, '操作失败'))

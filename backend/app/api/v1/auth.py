@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthUser, get_current_user
@@ -31,12 +32,46 @@ class RefreshRequest(BaseModel):
 
 
 class LogoutRequest(BaseModel):
-    refreshToken: str | None = None
+    refreshToken: str | None = Field(default=None, max_length=2048)
 
 
 class ChangePasswordRequest(BaseModel):
     oldPassword: str = Field(..., min_length=1, max_length=128)
     newPassword: str = Field(..., min_length=10, max_length=128)
+
+
+def _is_trusted_proxy(peer_host: str, settings: Settings) -> bool:
+    if not peer_host:
+        return False
+    entries = [e.strip() for e in (settings.TRUSTED_PROXY_IPS or "").split(",") if e.strip()]
+    if peer_host in entries:
+        return True
+    try:
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if peer_ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif peer_ip == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _extract_client_ip(request: Request, settings: Settings) -> str:
+    peer_host = request.client.host if request.client and request.client.host else ""
+    if _is_trusted_proxy(peer_host, settings):
+        forwarded = (
+            request.headers.get("X-Real-IP", "").strip()
+            or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        )
+        if forwarded:
+            return forwarded
+    return peer_host or "unknown"
 
 
 def _decode_refresh_allow_expired(token: str, settings: Settings) -> dict | None:
@@ -52,7 +87,7 @@ def _decode_refresh_allow_expired(token: str, settings: Settings) -> dict | None
         )
     except Exception:
         return None
-    if payload.get("typ") != "refresh":
+    if payload.get("type") != "refresh":
         return None
     return payload
 
@@ -65,17 +100,15 @@ def login(
     settings: Settings = Depends(get_settings),
     redis_store: RedisStore = Depends(get_redis_store),
 ):
-    forwarded = request.headers.get("X-Real-IP") or (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    )
-    client_ip = forwarded or (request.client.host if request.client and request.client.host else "unknown")
-    rl_key = f"{body.username.strip()}:{client_ip}"
+    client_ip = _extract_client_ip(request, settings)
+    username_norm = body.username.strip().lower()
+    rl_key = f"{username_norm}:{client_ip}"
     if not redis_store.check_login_rate_limit(
         rl_key, settings.LOGIN_RATE_LIMIT_ATTEMPTS, settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
     ):
         raise AppError(429, 42901, "登录失败次数过多，请 5 分钟后再试")
 
-    user = db.execute(select(SysUser).where(SysUser.username == body.username)).scalar_one_or_none()
+    user = db.execute(select(SysUser).where(func.lower(SysUser.username) == username_norm)).scalar_one_or_none()
     if user is None or not verify_password(body.password, user.password_hash):
         raise AppError(401, 40101, "用户名或密码错误")
     if user.status != 1:

@@ -204,7 +204,11 @@ def require_permission(*perm_codes: str) -> Callable[..., TenantContext]:
 
 # Module mapping for License `modules` scope enforcement on write requests (M1..M12 per doc §4)
 _WRITE_MODULE_PREFIXES: list[tuple[str, str]] = [
+    ("/api/v1/approvals/tasks", "M1"),
+    ("/api/v1/approval-flows", "M1"),
     ("/api/v1/files", "M2"),
+    ("/api/v1/groups", "M3"),
+    ("/api/v1/leave-requests", "M3"),
     ("/api/v1/projects", "M4"),
     ("/api/v1/progress-reports", "M4"),
     ("/api/v1/project-handovers", "M4"),
@@ -219,7 +223,7 @@ _WRITE_MODULE_PREFIXES: list[tuple[str, str]] = [
     ("/api/v1/stock-usages", "M8"),
     ("/api/v1/achievements", "M9"),
     ("/api/v1/notices", "M10"),
-    ("/api/v1/groups", "M3"),
+    ("/api/v1/notifications", "M10"),
 ]
 
 

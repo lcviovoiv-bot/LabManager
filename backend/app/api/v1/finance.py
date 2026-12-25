@@ -151,7 +151,7 @@ class CreatePurchaseRequest(BaseModel):
 @router.post("/purchases", dependencies=[Depends(require_writable_license)])
 def create_purchase(
     req: CreatePurchaseRequest,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: TenantContext = Depends(require_permission("purchase:apply")),
     db: Session = Depends(get_db),
 ):
     data = PurchaseService.create_purchase(

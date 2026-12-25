@@ -414,6 +414,25 @@ class PurchaseService:
             amt = q2(actual_amount)
             if amt <= Decimal("0.00"):
                 raise AppError(400, 40001, "实付金额必须大于 0")
+            if amt > q2(pr.estimated_amount):
+                raise AppError(
+                    400,
+                    40001,
+                    f"实付金额（{amt} 元）不能超过审批通过的预估上限（{q2(pr.estimated_amount)} 元）",
+                )
+            if amt >= Decimal("5000"):
+                quote_cnt = int(
+                    db.execute(
+                        select(func.count(PurchaseQuote.id)).where(PurchaseQuote.purchase_id == pr.id)
+                    ).scalar_one()
+                    or 0
+                )
+                if quote_cnt < 3:
+                    raise AppError(
+                        400,
+                        40002,
+                        "实付金额 >= 5000 元时，该采购单必须已具备至少 3 家不同供应商的独立比价单",
+                    )
             values["actual_amount"] = amt
 
         claim = db.execute(

@@ -292,6 +292,7 @@ async function onVoucherUpload(e: Event) {
     const res: any = await http.post('/reimbursements/parse-voucher', fd)
     const d = res.data || {}
     reimbForm.invoiceNo = d.invoiceNo || ''
+    reimbForm.invoiceDate = d.date || ''
     reimbForm.sellerName = d.sellerName || ''
     reimbForm.amount = Number(d.amount || 0)
     reimbForm.sourceChannel = d.channel || 'EINVOICE'

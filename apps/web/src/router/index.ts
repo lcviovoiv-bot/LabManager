@@ -53,7 +53,7 @@ const router = createRouter({
   ]
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   const token = localStorage.getItem('lm_access_token')
   if (to.path !== '/login' && !token) {
     return '/login'
@@ -72,8 +72,17 @@ router.beforeEach((to) => {
     return '/dashboard'
   }
   const allowedRoles = to.meta?.roles as string[] | undefined
-  if (allowedRoles && session.roleCode && !allowedRoles.includes(session.roleCode)) {
-    return '/dashboard'
+  if (allowedRoles) {
+    if (!session.roleCode) {
+      try {
+        await session.loadGroups()
+      } catch {
+        return '/dashboard'
+      }
+    }
+    if (!session.roleCode || !allowedRoles.includes(session.roleCode)) {
+      return '/dashboard'
+    }
   }
   return true
 })

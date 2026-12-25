@@ -258,6 +258,43 @@ class AdminBootstrapService:
         user.password_hash = hash_password(new_password)
         user.token_version += 1
         _write_audit(db, None, operator_id, "ADMIN_RESET_PASSWORD", "SYS_USER", str(user.id), {"username": user.username})
+
+        # Also log audit & notify each active group's PI(s) so group owners are alerted to superadmin resets
+        active_group_ids = db.execute(
+            select(SysGroupMember.group_id).where(
+                SysGroupMember.user_id == user.id,
+                SysGroupMember.status == 1,
+            )
+        ).scalars().all()
+        for gid in set(active_group_ids):
+            _write_audit(
+                db,
+                gid,
+                operator_id,
+                "ADMIN_RESET_PASSWORD",
+                "SYS_USER",
+                str(user.id),
+                {"username": user.username, "realName": user.real_name},
+            )
+            pi_ids = db.execute(
+                select(SysGroupMember.user_id)
+                .join(SysRole, SysRole.id == SysGroupMember.role_id)
+                .where(
+                    SysGroupMember.group_id == gid,
+                    SysGroupMember.status == 1,
+                    SysRole.role_code == "PI",
+                )
+            ).scalars().all()
+            for pi_uid in set(pi_ids):
+                ApprovalService.notify_user(
+                    db,
+                    gid,
+                    pi_uid,
+                    "安全提醒：系统管理员重置了课题组成员密码",
+                    f"超级管理员已重置成员 {user.real_name}（{user.username}）的登录密码并强制下线旧会话，如非本人申请请及时核查。",
+                    category="SECURITY",
+                )
+
         db.commit()
         get_redis_store().set_token_version(user.id, user.token_version)
         return {"userId": user.id, "tokenVersion": user.token_version}
@@ -269,6 +306,8 @@ class AdminBootstrapService:
             raise AppError(404, 40401, "课题组不存在")
         if status not in (0, 1):
             raise AppError(400, 40001, "状态仅支持 1（启用）或 0（停用）")
+        if status == 1 and grp.status != 1:
+            _assert_group_quota(db)
         grp.status = status
         _write_audit(db, group_id, operator_id, "ADMIN_SET_GROUP_STATUS", "SYS_GROUP", str(group_id), {"status": status})
         db.commit()
@@ -319,21 +358,24 @@ class GroupMemberService:
         if role is None:
             raise AppError(400, 40001, "角色定义不存在")
 
-        user: SysUser | None = None
         if user_id is not None:
-            user = db.get(SysUser, user_id)
-            if user is None or user.status != 1:
-                raise AppError(400, 40001, "指定用户不存在或已停用")
-        elif username and username.strip():
+            raise AppError(400, 40001, "安全隔离策略：禁止仅凭 userId 盲拉用户入组，请提供精确的 username 与 realName")
+
+        user: SysUser | None = None
+        if username and username.strip():
             uname = username.strip()
             existing = db.execute(select(SysUser).where(SysUser.username == uname)).scalar_one_or_none()
             if existing is not None:
+                if existing.is_super_admin == 1:
+                    raise AppError(403, 40301, "安全隔离策略：禁止将系统超级管理员加入课题组")
                 if existing.status != 1:
                     raise AppError(400, 40001, "该用户名对应的账号已停用")
+                if not real_name or real_name.strip() != existing.real_name:
+                    raise AppError(400, 40001, "添加已有账号入组时必须同时核验姓名 realName，且与系统登记姓名一致")
                 user = existing
             else:
                 if not password or not real_name or not real_name.strip():
-                    raise AppError(400, 40001, "新用户入组必须提供初始密码 password 和姓名 realName（已有账号则直接填写 username 即可）")
+                    raise AppError(400, 40001, "新用户入组必须提供初始密码 password 和姓名 realName")
                 validate_password_strength(password, username=uname)
                 _assert_user_quota(db)
                 user = SysUser(
@@ -347,7 +389,7 @@ class GroupMemberService:
                 db.add(user)
                 db.flush()
         else:
-            raise AppError(400, 40001, "请提供 userId 或 username")
+            raise AppError(400, 40001, "请提供 username 与 realName")
 
         if user.is_super_admin == 1:
             raise AppError(403, 40301, "安全隔离策略：禁止将系统超级管理员加入课题组")

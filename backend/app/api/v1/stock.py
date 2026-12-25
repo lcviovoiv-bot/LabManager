@@ -175,7 +175,8 @@ def list_pending_controlled_claims(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    return ok(StockService.list_pending_controlled_claims(db, ctx.group_id))
+    op_filter = ctx.user.user_id if ctx.role_code == "MEMBER" else None
+    return ok(StockService.list_pending_controlled_claims(db, ctx.group_id, operator_id=op_filter))
 
 
 @router.post("/stock-usages/{usage_id}/approve", dependencies=[Depends(require_writable_license)])

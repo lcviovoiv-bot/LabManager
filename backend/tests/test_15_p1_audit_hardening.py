@@ -67,13 +67,13 @@ def test_p1_2_block_superadmin_group_add_and_no_cross_group_kickout(test_env):
     pi_a_h = {"Authorization": f"Bearer {pi_a['accessToken']}", "X-Group-Id": str(ids["g1_id"])}
     pi_b_h = {"Authorization": f"Bearer {pi_b['accessToken']}", "X-Group-Id": str(ids["g2_id"])}
 
-    # 1. Attempting to add superadmin by userId or username -> 403
+    # 1. Attempting to add superadmin by userId (blocked as blind userId add: 400) or username -> 403
     r_sa_id = client.post(
         f"/api/v1/groups/{ids['g1_id']}/members",
         json={"userId": ids["sa_id"], "roleCode": "MEMBER"},
         headers=pi_a_h,
     )
-    assert r_sa_id.status_code == 403
+    assert r_sa_id.status_code in (400, 403)
 
     r_sa_name = client.post(
         f"/api/v1/groups/{ids['g1_id']}/members",
@@ -82,10 +82,10 @@ def test_p1_2_block_superadmin_group_add_and_no_cross_group_kickout(test_env):
     )
     assert r_sa_name.status_code == 403
 
-    # 2. Adding existing user pi_beta to Group Alpha MUST NOT invalidate pi_beta's active session
+    # 2. Adding existing user pi_beta to Group Alpha (via exact username + realName) MUST NOT invalidate pi_beta's active session
     r_add = client.post(
         f"/api/v1/groups/{ids['g1_id']}/members",
-        json={"userId": ids["pi_beta_id"], "roleCode": "MEMBER"},
+        json={"username": "pi_beta", "realName": "王导师", "roleCode": "MEMBER"},
         headers=pi_a_h,
     )
     assert r_add.status_code == 200, r_add.text

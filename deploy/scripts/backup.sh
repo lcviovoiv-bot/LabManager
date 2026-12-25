@@ -53,9 +53,24 @@ fi
 STAMP="$(date +%Y%m%d_%H%M%S)"
 STAGING="${BACKUP_DIR}/.${STAMP}.tmp"
 TARGET="${BACKUP_DIR}/${STAMP}"
+LOCK_FILE="${BACKUP_DIR}/.labmanager-backup.lock"
+
+mkdir -p "$BACKUP_DIR"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "ERROR: another backup process is already running (lock: ${LOCK_FILE})." >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "$STAGING"
-trap 'rm -rf "$STAGING"' ERR
+cleanup_staging() {
+  if [[ -n "${STAGING:-}" && -d "$STAGING" ]]; then
+    rm -rf -- "$STAGING"
+  fi
+}
+trap cleanup_staging EXIT
 
 echo "[1/5] Backing up MySQL database (atomic)..."
 docker exec -e MYSQL_PWD="${MYSQL_PASSWORD}" labmanager-mysql mysqldump \
@@ -81,14 +96,19 @@ else
   echo "  Info: ${FILES_DIR} not found, skipping local files volume backup."
 fi
 
-echo "[4/5] Mirroring MinIO bucket (if mc is installed)..."
-if command -v mc >/dev/null 2>&1; then
-  mc mirror --overwrite local-minio/"${MINIO_BUCKET}" "${STAGING}/minio"
+echo "[4/5] Mirroring MinIO bucket (if labmanager-minio is running and mc is installed)..."
+if docker ps --filter "name=^/labmanager-minio$" --filter "status=running" -q | grep -q .; then
+  if command -v mc >/dev/null 2>&1; then
+    mc mirror --overwrite local-minio/"${MINIO_BUCKET}" "${STAGING}/minio"
+  else
+    echo "  Warning: labmanager-minio is running but 'mc' client not found, skipping object mirror."
+  fi
 else
-  echo "  Warning: MinIO client 'mc' not found, skipping object mirror."
+  echo "  Info: labmanager-minio container not running (standard profile), skipping MinIO mirror."
 fi
 
 mv "$STAGING" "$TARGET"
+STAGING=""
 
 echo "[5/5] Pruning backups older than ${RETENTION_DAYS} days..."
 # 仅清理符合 YYYYMMDD_HHMMSS 命名的时间戳备份目录与超过 1 天的残留 .tmp 暂存目录，不触碰其他文件

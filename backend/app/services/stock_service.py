@@ -341,6 +341,7 @@ class StockService:
         source: str,
         operator_id: int,
         ref_id: int | None = None,
+        existing_usage: StockUsage | None = None,
     ) -> dict[str, Any]:
         """按 FEFO（先到期先出）跨批次原子扣减库存。调用方负责最终 commit。"""
         req_qty = q2(quantity)
@@ -417,17 +418,22 @@ class StockService:
         remaining_need = req_qty
         deducted_total = Decimal("0.00")
         batch_details: list[dict[str, Any]] = []
+        is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+        reusable_usage = existing_usage
 
         for b in batches:
             if remaining_need <= Decimal("0.00"):
                 break
-            # Atomic conditional deduction per batch to guarantee no negative stock under concurrency
+            # Atomic conditional deduction per batch with row lock on MySQL/PostgreSQL
             for _ in range(4):
-                fresh_b = db.execute(
+                fresh_stmt = (
                     select(StockBatch)
                     .where(StockBatch.id == b.id, StockBatch.group_id == group_id)
                     .execution_options(populate_existing=True)
-                ).scalar_one_or_none()
+                )
+                if not is_sqlite:
+                    fresh_stmt = fresh_stmt.with_for_update()
+                fresh_b = db.execute(fresh_stmt).scalar_one_or_none()
                 if fresh_b is None or fresh_b.status != 1 or q2(fresh_b.remaining_qty) <= Decimal("0.00"):
                     break
                 take = min(q2(fresh_b.remaining_qty), remaining_need)
@@ -448,18 +454,25 @@ class StockService:
                     )
                 )
                 if res.rowcount == 1:
-                    db.add(
-                        StockUsage(
-                            group_id=group_id,
-                            material_id=material_id,
-                            batch_id=fresh_b.id,
-                            quantity=take,
-                            source=source,
-                            usage_status="DEDUCTED",
-                            ref_id=ref_id,
-                            operator_id=operator_id,
+                    if reusable_usage is not None:
+                        reusable_usage.batch_id = fresh_b.id
+                        reusable_usage.quantity = take
+                        reusable_usage.source = source
+                        reusable_usage.usage_status = "DEDUCTED"
+                        reusable_usage = None
+                    else:
+                        db.add(
+                            StockUsage(
+                                group_id=group_id,
+                                material_id=material_id,
+                                batch_id=fresh_b.id,
+                                quantity=take,
+                                source=source,
+                                usage_status="DEDUCTED",
+                                ref_id=ref_id,
+                                operator_id=operator_id,
+                            )
                         )
-                    )
                     deducted_total = q2(deducted_total + take)
                     remaining_need = q2(remaining_need - take)
                     batch_details.append({"batchId": fresh_b.id, "batchCode": fresh_b.batch_code, "taken": float(take)})
@@ -640,8 +653,10 @@ class StockService:
         }
 
     @staticmethod
-    def list_pending_controlled_claims(db: Session, group_id: int) -> list[dict[str, Any]]:
-        rows = db.execute(
+    def list_pending_controlled_claims(
+        db: Session, group_id: int, operator_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        stmt = (
             select(StockUsage, Material, SysUser)
             .join(Material, Material.id == StockUsage.material_id)
             .join(SysUser, SysUser.id == StockUsage.operator_id)
@@ -649,8 +664,10 @@ class StockService:
                 StockUsage.group_id == group_id,
                 StockUsage.usage_status == "PENDING_APPROVAL",
             )
-            .order_by(StockUsage.id.desc())
-        ).all()
+        )
+        if operator_id is not None:
+            stmt = stmt.where(StockUsage.operator_id == operator_id)
+        rows = db.execute(stmt.order_by(StockUsage.id.desc())).all()
         return [
             {
                 "id": u.id,
@@ -722,9 +739,10 @@ class StockService:
                 group_id=group_id,
                 material_id=usage.material_id,
                 quantity=q2(usage.quantity),
-                source="APPROVED_CONTROLLED_CLAIM",
+                source="CONTROLLED_CLAIM",
                 operator_id=usage.operator_id,
                 ref_id=usage.id,
+                existing_usage=usage,
             )
         except Exception:
             db.rollback()

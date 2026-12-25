@@ -87,16 +87,10 @@ _PREVIEW_DOWNLOAD_PATH_RE = re.compile(r"^/api/v1/files/(\d+)/download$")
 @router.get("/preview-auth")
 def preview_auth(
     x_original_uri: str | None = Header(default=None, alias="X-Original-URI"),
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    redis_store: RedisStore = Depends(get_redis_store),
 ):
-    """Nginx auth_request endpoint for /preview/ (kkFileView) preventing unauthenticated SSRF."""
-    if credentials is not None:
-        get_current_user(credentials=credentials, settings=settings, db=db, redis_store=redis_store)
-        return Response(status_code=204)
-
+    """Nginx auth_request endpoint for /preview/ (kkFileView) preventing unauthenticated & Bearer SSRF."""
     if not x_original_uri:
         raise AppError(401, 40101, "缺少文件预览鉴权凭据")
 
@@ -108,7 +102,7 @@ def preview_auth(
     b64_raw = url_vals[0].strip()
     try:
         padded = b64_raw + "=" * ((4 - len(b64_raw) % 4) % 4)
-        decoded_url = base64.b64decode(padded).decode("utf-8")
+        decoded_url = base64.urlsafe_b64decode(padded).decode("utf-8")
     except Exception:
         raise AppError(403, 40301, "预览目标地址编码非法")
 
@@ -127,7 +121,7 @@ def preview_auth(
     if not token_vals or not token_vals[0]:
         raise AppError(401, 40101, "预览目标缺少有效签名 Token")
 
-    FileService.verify_preview_token(token_vals[0], file_id)
+    FileService.verify_preview_token(token_vals[0], file_id, db=db)
     return Response(status_code=204)
 
 
@@ -187,7 +181,7 @@ def _resolve_download_context(
 ) -> tuple[int, int]:
     """Return (group_id, operator_user_id) for token or Bearer authenticated download."""
     if token:
-        group_id = FileService.verify_preview_token(token, file_id)
+        group_id = FileService.verify_preview_token(token, file_id, db=db)
         try:
             payload = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
             operator_id = int(payload.get("uid") or 0)

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   backend-pytest-mysql-redis:
     name: Backend Alembic + Pytest (MySQL 8.0 + Redis 7)
@@ -79,7 +82,7 @@ jobs:
           node-version: '20'
           cache: 'pnpm'
       - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
       - name: Typecheck all packages and apps
         run: pnpm typecheck
       - name: Build web and h5 apps

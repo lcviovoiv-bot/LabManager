@@ -76,7 +76,8 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
         originalConfig &&
         !originalConfig._retry &&
         !originalConfig.url?.includes("/auth/login") &&
-        !originalConfig.url?.includes("/auth/refresh")
+        !originalConfig.url?.includes("/auth/refresh") &&
+        !originalConfig.url?.includes("/auth/logout")
       ) {
         const refreshToken = adapter.getRefreshToken();
         if (!refreshToken) {
@@ -106,7 +107,12 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
             { refreshToken },
             { timeout: 15000 }
           );
-          const { accessToken, refreshToken: nextRefresh } = resp.data.data;
+          const payload = resp.data?.data;
+          const accessToken = payload?.accessToken;
+          const nextRefresh = payload?.refreshToken;
+          if (!accessToken || typeof accessToken !== "string") {
+            throw new Error("Empty accessToken from refresh endpoint");
+          }
           adapter.setTokens(accessToken, nextRefresh);
           flushQueue(null, accessToken);
           originalConfig.headers.Authorization = `Bearer ${accessToken}`;

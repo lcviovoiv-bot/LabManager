@@ -135,10 +135,12 @@
     </el-dialog>
 
     <el-dialog v-model="labelDialog" :title="`容器标签：${labelBatch?.batchCode || ''}`" width="520px">
-      <div v-if="labelSvg" v-html="labelSvg" style="border: 1px solid var(--lm-border-subtle); background: #fff; padding: 8px; border-radius: var(--lm-radius-control); text-align: center" />
+      <div v-if="labelBlobUrl" style="border: 1px solid var(--lm-border-subtle); background: #fff; padding: 8px; border-radius: var(--lm-radius-control); text-align: center">
+        <img :src="labelBlobUrl" alt="容器二维码标签" style="max-width: 100%; height: auto; display: inline-block" />
+      </div>
       <template #footer>
         <el-button @click="labelDialog = false">关闭</el-button>
-        <el-button type="primary" @click="printLabel">打印标签</el-button>
+        <el-button type="primary" :disabled="!labelBlobUrl" @click="printLabel">打印标签</el-button>
       </template>
     </el-dialog>
 
@@ -166,7 +168,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getErrorMessage, http } from '../api/http'
 import { useSessionStore } from '../stores/session'
@@ -197,7 +199,24 @@ const claimIdemKey = ref('')
 
 const labelDialog = ref(false)
 const labelBatch = ref<any>(null)
-const labelSvg = ref('')
+const labelBlobUrl = ref('')
+
+function revokeLabelBlobUrl() {
+  if (labelBlobUrl.value) {
+    URL.revokeObjectURL(labelBlobUrl.value)
+    labelBlobUrl.value = ''
+  }
+}
+
+watch(labelDialog, (open) => {
+  if (!open) {
+    revokeLabelBlobUrl()
+  }
+})
+
+onBeforeUnmount(() => {
+  revokeLabelBlobUrl()
+})
 
 const reconcileDialog = ref(false)
 const reconcileTarget = ref<any>(null)
@@ -323,8 +342,10 @@ async function submitClaim() {
 async function showLabel(row: any) {
   try {
     const svg: any = await http.get(`/stock-batches/${row.id}/label.svg`, { responseType: 'text' })
+    const svgText = typeof svg === 'string' ? svg : String(svg?.data || '')
+    revokeLabelBlobUrl()
+    labelBlobUrl.value = URL.createObjectURL(new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }))
     labelBatch.value = row
-    labelSvg.value = typeof svg === 'string' ? svg : String(svg?.data || '')
     labelDialog.value = true
   } catch (err) {
     ElMessage.error(getErrorMessage(err, '生成标签失败'))
@@ -332,6 +353,7 @@ async function showLabel(row: any) {
 }
 
 function printLabel() {
+  if (!labelBlobUrl.value) return
   const iframe = document.createElement('iframe')
   iframe.style.position = 'fixed'
   iframe.style.right = '0'
@@ -341,15 +363,25 @@ function printLabel() {
   iframe.style.border = '0'
   document.body.appendChild(iframe)
   const doc = iframe.contentDocument
-  if (!doc) return
-  doc.open()
-  doc.write(`<html><head><title>${labelBatch.value?.batchCode || 'label'}</title></head><body style="margin:0">${labelSvg.value}</body></html>`)
-  doc.close()
-  iframe.onload = () => {
+  if (!doc) {
+    document.body.removeChild(iframe)
+    return
+  }
+  doc.title = String(labelBatch.value?.batchCode || 'label')
+  doc.body.style.margin = '0'
+  const img = doc.createElement('img')
+  img.alt = '容器二维码标签'
+  img.style.maxWidth = '100%'
+  img.style.display = 'block'
+  img.onload = () => {
     iframe.contentWindow?.focus()
     iframe.contentWindow?.print()
-    setTimeout(() => document.body.removeChild(iframe), 1000)
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe)
+    }, 1000)
   }
+  img.src = labelBlobUrl.value
+  doc.body.appendChild(img)
 }
 
 function openReconcile(row: any) {

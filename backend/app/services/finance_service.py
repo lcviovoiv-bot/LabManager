@@ -3,6 +3,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+import unicodedata
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -14,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.models.core import SysAuditLog
-from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseRequest, Reimbursement
+from app.models.finance import BudgetItem, BudgetLedger, Fund, PurchaseQuote, PurchaseRequest, Reimbursement
 from app.services.approval_service import ApprovalService
 from app.services.budget_service import BudgetService, compute_available, q2
 from app.services.purchase_service import (
@@ -27,13 +29,24 @@ from app.utils.reconcile_matcher import match_shadow_vs_school
 ACTIVE_EXCLUDED_STATUSES = ("REJECTED", "REVERSED")
 
 
+def normalize_invoice_no(invoice_no: str | None) -> str:
+    """Normalize invoice number (NFKC + uppercase + strip spaces/hyphens/NO./# prefixes) to block bypass variants."""
+    if not invoice_no:
+        return ""
+    s = unicodedata.normalize("NFKC", str(invoice_no)).strip().upper()
+    s = re.sub(r"^(?:NO\.?|#|发票号码[:：]?)\s*", "", s)
+    s = re.sub(r"[\s\-_]+", "", s)
+    return s
+
+
 def is_invoice_active(db: Session, invoice_no: str) -> bool:
-    if not invoice_no or not invoice_no.strip():
+    norm = normalize_invoice_no(invoice_no)
+    if not norm:
         return False
     exists = db.execute(
         select(Reimbursement.id)
         .where(
-            Reimbursement.invoice_no == invoice_no.strip(),
+            Reimbursement.invoice_no == norm,
             Reimbursement.status.notin_(ACTIVE_EXCLUDED_STATUSES),
         )
         .limit(1)
@@ -257,7 +270,7 @@ class FinanceService:
         source_channel: str = "EINVOICE",
         purchase_id: int | None = None,
     ) -> dict[str, Any]:
-        inv = invoice_no.strip()
+        inv = normalize_invoice_no(invoice_no)
         if not inv:
             raise AppError(400, 40001, "发票号码不能为空")
         amt = q2(amount)
@@ -287,6 +300,38 @@ class FinanceService:
                     40901,
                     f"关联采购单当前状态为 {pr.status}，仅审批通过且处于执行中的采购单可关联报销（防止释放未冻结预算）",
                 )
+            # Enforce cumulative reimbursement ceiling & 5000-yuan 3-quote policy on linked purchase
+            existing_reimbs = db.execute(
+                select(Reimbursement.amount, Reimbursement.reversed_amount).where(
+                    Reimbursement.group_id == group_id,
+                    Reimbursement.purchase_id == purchase_id,
+                    Reimbursement.status.notin_(ACTIVE_EXCLUDED_STATUSES),
+                )
+            ).all()
+            cum_effective = sum(
+                (q2(Decimal(r_amt) - Decimal(r_rev or Decimal("0.00"))) for r_amt, r_rev in existing_reimbs),
+                Decimal("0.00"),
+            )
+            projected = q2(cum_effective + amt)
+            if projected > q2(pr.estimated_amount):
+                raise AppError(
+                    400,
+                    40001,
+                    f"关联采购单 #{pr.id} 累计有效报销金额（{projected} 元）不可超过采购预估上限（{q2(pr.estimated_amount)} 元）",
+                )
+            if projected >= Decimal("5000"):
+                quote_cnt = int(
+                    db.execute(
+                        select(func.count(PurchaseQuote.id)).where(PurchaseQuote.purchase_id == pr.id)
+                    ).scalar_one()
+                    or 0
+                )
+                if quote_cnt < 3:
+                    raise AppError(
+                        400,
+                        40002,
+                        "关联采购单累计有效报销金额 >= 5000 元时，该采购单必须已具备至少 3 家不同供应商的比价单",
+                    )
 
         if is_invoice_active(db, inv):
             raise AppError(409, 40901, f"发票号码 {inv} 已被有效/在途报销单使用，禁止重复报销")
@@ -637,8 +682,19 @@ class FinanceService:
                 pr = db.execute(pr_stmt).scalar_one_or_none()
                 if pr is not None and pr.status in PURCHASE_REIMB_LINKABLE_STATUSES:
                     cur_rem = q2(pr.frozen_remaining if pr.frozen_remaining is not None else Decimal("0.00"))
-                    max_refill = q2(q2(pr.estimated_amount) - cur_rem)
-                    refill = min(amt, max_refill)
+                    active_reimb_rows = db.execute(
+                        select(Reimbursement.amount, Reimbursement.reversed_amount).where(
+                            Reimbursement.group_id == group_id,
+                            Reimbursement.purchase_id == pr.id,
+                            Reimbursement.status.in_(("APPROVED", "PAID_BY_SCHOOL")),
+                        )
+                    ).all()
+                    net_reimbursed = sum(
+                        (q2(Decimal(r_amt) - Decimal(r_rev or Decimal("0.00"))) for r_amt, r_rev in active_reimb_rows),
+                        Decimal("0.00"),
+                    )
+                    target_frozen = max(Decimal("0.00"), q2(q2(pr.estimated_amount) - net_reimbursed))
+                    refill = max(Decimal("0.00"), min(amt, q2(target_frozen - cur_rem)))
                     if refill > Decimal("0.00"):
                         BudgetService.freeze(
                             db=db,

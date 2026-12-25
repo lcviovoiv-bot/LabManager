@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     # Failed login rate-limit (per username+IP per 5-minute window)
     LOGIN_RATE_LIMIT_ATTEMPTS: int = 20
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
+    # Trusted reverse-proxy IPs/CIDRs allowed to supply X-Real-IP / X-Forwarded-For
+    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,testclient"
 
     # Offline License paths & keys (read-only verification key separated from writable heartbeat dir)
     HOST_FINGERPRINT_PATH: str = "/run/labmanager/host-fingerprint.json"

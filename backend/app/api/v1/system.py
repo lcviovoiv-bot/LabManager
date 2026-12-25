@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -32,7 +32,10 @@ def list_notifications(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Notification).where(Notification.user_id == ctx.user.user_id)
+    stmt = select(Notification).where(
+        Notification.user_id == ctx.user.user_id,
+        or_(Notification.group_id == ctx.group_id, Notification.group_id.is_(None)),
+    )
     if unreadOnly:
         stmt = stmt.where(Notification.is_read == 0)
     rows = db.execute(stmt.order_by(Notification.is_read.asc(), Notification.id.desc()).limit(100)).scalars().all()
@@ -58,7 +61,11 @@ def mark_notification_read(
     db: Session = Depends(get_db),
 ):
     n = db.execute(
-        select(Notification).where(Notification.id == notification_id, Notification.user_id == ctx.user.user_id)
+        select(Notification).where(
+            Notification.id == notification_id,
+            Notification.user_id == ctx.user.user_id,
+            or_(Notification.group_id == ctx.group_id, Notification.group_id.is_(None)),
+        )
     ).scalar_one_or_none()
     if n is None:
         raise AppError(404, 40401, "通知不存在")
@@ -73,7 +80,13 @@ def mark_all_notifications_read(
     db: Session = Depends(get_db),
 ):
     db.execute(
-        update(Notification).where(Notification.user_id == ctx.user.user_id, Notification.is_read == 0).values(is_read=1)
+        update(Notification)
+        .where(
+            Notification.user_id == ctx.user.user_id,
+            Notification.is_read == 0,
+            or_(Notification.group_id == ctx.group_id, Notification.group_id.is_(None)),
+        )
+        .values(is_read=1)
     )
     db.commit()
     return ok({"readAll": True})

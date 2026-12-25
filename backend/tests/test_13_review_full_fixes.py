@@ -110,10 +110,10 @@ def test_super_admin_bootstrap_and_license_quota(test_env):
     )
     assert add_m.status_code == 200, add_m.text
 
-    # Add fin_gamma to GRP-GAMMA as FINANCE_ADMIN by userId, then adjust role to GROUP_ADMIN
+    # Add fin_gamma to GRP-GAMMA as FINANCE_ADMIN by exact username + realName, then adjust role to GROUP_ADMIN
     add_fin = client.post(
         f"/api/v1/groups/{g3_id}/members",
-        json={"userId": fin_uid, "roleCode": "FINANCE_ADMIN"},
+        json={"username": "fin_gamma", "realName": "钱财务", "roleCode": "FINANCE_ADMIN"},
         headers=pi_gamma_h,
     )
     assert add_fin.status_code == 200, add_fin.text

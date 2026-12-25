@@ -32,8 +32,17 @@ services:
       kkfileview:
         condition: service_started
 
+  init-permissions:
+    image: alpine:3.20
+    container_name: labmanager-init-permissions
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /var/lib/labmanager/license /var/lib/labmanager/files && chown -R 10001:10001 /var/lib/labmanager/license /var/lib/labmanager/files"]
+    volumes:
+      - ./data/license:/var/lib/labmanager/license
+      - ./data/files:/var/lib/labmanager/files
+
   backend:
-    image: labmanager-backend:latest
+    image: labmanager-backend:2.0
     build:
       context: ..
       dockerfile: backend/Dockerfile
@@ -70,6 +79,8 @@ services:
       - frontend_net
       - backend_net
     depends_on:
+      init-permissions:
+        condition: service_completed_successfully
       mysql:
         condition: service_healthy
       redis:
@@ -144,16 +155,18 @@ services:
 
   # MinIO 为可选对象存储增强组件，仅在 --profile full 下启动
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
     profiles: ["full"]
     container_name: labmanager-minio
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-labmanager}
-      # 注意：Compose 会对整份文件做变量插值，此处不能用 :?，否则标准档启动也会被阻断；
-      # 启用 --profile full 时必须设置 MINIO_SECRET_KEY（见 deploy/.env.example）
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-}
+      # 启用 --profile full 时务必在 deploy/.env 中配置强口令 MINIO_SECRET_KEY
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-ChangeMe_MinIO_OnlyFullProfile}
     volumes:
       - ./data/minio:/data
     networks:
@@ -165,6 +178,12 @@ services:
     profiles: ["full"]
     container_name: labmanager-rabbitmq
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-labmanager}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-ChangeMe_RabbitMQ_OnlyFullProfile}
     networks:
       - backend_net
 
@@ -172,9 +191,13 @@ services:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.13.4
     profiles: ["full"]
     container_name: labmanager-es
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
     environment:
       discovery.type: single-node
-      xpack.security.enabled: "false"
+      xpack.security.enabled: "true"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-ChangeMe_Elastic_OnlyFullProfile}
     restart: unless-stopped
     networks:
       - backend_net

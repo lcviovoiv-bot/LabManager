@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import AppError
-from app.models.core import SysAuditLog, SysUser
+from app.models.core import SysAuditLog, SysGroupMember, SysUser
 from app.models.ext import FileFolder, FileObject, FileVersion
 from app.utils.time_util import iso_utc
 
@@ -442,12 +442,15 @@ class FileService:
         now = datetime.now(timezone.utc)
         watermark_text = f"{real_name} ({username}) · G{group_id} · {now.strftime('%Y-%m-%d %H:%M UTC')}"
         settings = get_settings()
+        user_obj = db.get(SysUser, user_id)
+        token_ver = int(user_obj.token_version) if user_obj is not None else 1
         preview_token = jwt.encode(
             {
                 "typ": "file_preview",
                 "fid": fobj.id,
                 "gid": group_id,
                 "uid": user_id,
+                "tv": token_ver,
                 "wm": watermark_text,
                 "exp": int((now + timedelta(minutes=15)).timestamp()),
             },
@@ -486,7 +489,7 @@ class FileService:
         }
 
     @staticmethod
-    def verify_preview_token(token: str, expected_file_id: int) -> int:
+    def verify_preview_token(token: str, expected_file_id: int, db: Session | None = None) -> int:
         settings = get_settings()
         try:
             payload = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
@@ -494,7 +497,23 @@ class FileService:
             raise AppError(401, 40101, "预览令牌无效或已过期") from exc
         if payload.get("typ") != "file_preview" or int(payload.get("fid", -1)) != expected_file_id:
             raise AppError(403, 40301, "预览令牌与目标文件不匹配")
-        return int(payload["gid"])
+        gid = int(payload["gid"])
+        if db is not None:
+            uid = int(payload.get("uid") or 0)
+            tv = payload.get("tv")
+            user = db.get(SysUser, uid)
+            if user is None or user.status != 1 or tv is None or int(tv) < int(user.token_version):
+                raise AppError(401, 40101, "预览令牌已失效，请重新获取预览链接")
+            mem = db.execute(
+                select(SysGroupMember.id).where(
+                    SysGroupMember.group_id == gid,
+                    SysGroupMember.user_id == uid,
+                    SysGroupMember.status == 1,
+                )
+            ).scalar_one_or_none()
+            if mem is None:
+                raise AppError(403, 40301, "成员已不在当前课题组，预览权限已失效")
+        return gid
 
     @staticmethod
     def render_watermark_svg(watermark_text: str) -> str:

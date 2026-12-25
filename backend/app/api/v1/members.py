@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -151,7 +151,7 @@ def offboard_member(
     if member_user_id == ctx.user.user_id:
         raise AppError(400, 40001, "严禁对自己执行离组清退操作")
 
-    row = db.execute(
+    stmt = (
         select(SysGroupMember, SysRole)
         .join(SysRole, SysRole.id == SysGroupMember.role_id)
         .where(
@@ -159,7 +159,10 @@ def offboard_member(
             SysGroupMember.user_id == member_user_id,
             SysGroupMember.status == 1,
         )
-    ).first()
+    )
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    row = db.execute(stmt).first()
     if row is None:
         raise AppError(404, 40401, "该成员不存在于本课题组或已离组")
 
@@ -197,8 +200,19 @@ def offboard_member(
     if user is None:
         raise AppError(404, 40401, "目标用户不存在")
 
-    membership.status = 3  # 已毕业离组
-    membership.left_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    claim = db.execute(
+        update(SysGroupMember)
+        .where(
+            SysGroupMember.id == membership.id,
+            SysGroupMember.group_id == ctx.group_id,
+            SysGroupMember.status == 1,
+        )
+        .values(status=3, left_at=now_naive)
+    )
+    if claim.rowcount != 1:
+        db.rollback()
+        raise AppError(409, 40901, "该成员已被其他管理员清退，请刷新重试")
 
     # Instant kickout: bump token_version in DB + Redis so all existing JWTs immediately fail
     user.token_version += 1

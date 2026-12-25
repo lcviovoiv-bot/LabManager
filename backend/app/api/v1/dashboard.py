@@ -260,11 +260,15 @@ def _dispatch_approval(
             return PurchaseService.approve_purchase(db, ctx.group_id, pid, ctx.user.user_id, comment=reason)
         return PurchaseService.reject_purchase(db, ctx.group_id, pid, ctx.user.user_id, reason)
     if raw.startswith("LEAVE-"):
+        if ctx.role_code not in ("PI", "GROUP_ADMIN"):
+            raise AppError(403, 40301, "无权审批请假单，仅 PI 或课题组管理员可操作")
         lid = _parse_id_suffix(raw, "LEAVE-", task_id)
         from app.services.member_admin_service import LeaveService
 
         return LeaveService.review_leave(db, ctx.group_id, lid, ctx.user.user_id, approve, reason)
     if raw.startswith("RESERVATION-"):
+        if ctx.role_code not in ("PI", "GROUP_ADMIN"):
+            raise AppError(403, 40301, "无权审批仪器预约单，仅 PI 或课题组管理员可操作")
         rid = _parse_id_suffix(raw, "RESERVATION-", task_id)
         from app.services.instrument_service import InstrumentService
 
@@ -272,6 +276,8 @@ def _dispatch_approval(
             return InstrumentService.approve_reservation(db, ctx.group_id, rid, ctx.user.user_id, comment=reason)
         return InstrumentService.reject_reservation(db, ctx.group_id, rid, ctx.user.user_id, reason=reason)
     if raw.startswith("HANDOVER-"):
+        if ctx.role_code not in ("PI", "GROUP_ADMIN"):
+            raise AppError(403, 40301, "无权审批课题交接单，仅 PI 或课题组管理员可操作")
         hid = _parse_id_suffix(raw, "HANDOVER-", task_id)
         from app.services.project_service import ProjectService
 
@@ -279,6 +285,8 @@ def _dispatch_approval(
             return ProjectService.approve_handover(db, ctx.group_id, hid, ctx.user.user_id, comment=reason)
         return ProjectService.reject_handover(db, ctx.group_id, hid, ctx.user.user_id, reason=reason)
     if raw.startswith("STOCK_CLAIM-"):
+        if ctx.role_code not in ("PI", "GROUP_ADMIN"):
+            raise AppError(403, 40301, "无权审批管控试剂领用单，仅 PI 或课题组管理员可操作")
         uid = _parse_id_suffix(raw, "STOCK_CLAIM-", task_id)
         from app.services.stock_service import StockService
 
