@@ -112,7 +112,12 @@ def test_p2_stock_pack_size_unit_conversion_idempotency_fingerprint_and_stocktak
     )
     assert b2_r.status_code == 200, b2_r.text
 
-    pend = client.get("/api/v1/stock-usages/pending-reconcile", headers=_auth_headers(pi_tok, g1)).json()["data"]
+    pend = [
+        x
+        for x in client.get("/api/v1/stock-usages/pending-reconcile", headers=_auth_headers(pi_tok, g1)).json()["data"]
+        if x["materialId"] == mat_id
+    ]
+    assert len(pend) >= 1
     usage_id = pend[0]["id"]
     rec_r = client.post(
         f"/api/v1/stock-usages/{usage_id}/reconcile",
