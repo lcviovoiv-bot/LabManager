@@ -113,19 +113,23 @@ class LicenseService:
 
     def _write_heartbeat_ts(self, now_utc: datetime) -> None:
         p = self._heartbeat_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        # Unique temp file per write to prevent concurrent thread races (P1-5)
-        fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix="hb-", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"lastSeenUtc": now_utc.isoformat()}, fh, ensure_ascii=False)
-            os.replace(tmp_name, p)
-        except Exception:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            # Unique temp file per write to prevent concurrent thread races (P1-5)
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix="hb-", suffix=".tmp")
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"lastSeenUtc": now_utc.isoformat()}, fh, ensure_ascii=False)
+                os.replace(tmp_name, p)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            # Graceful fallback: DB last_run_time still guards against clock rollback if host mount is read-only
+            return
 
     def _get_high_water_mark(self, db: Session, existing_lic: SysLicense | None = None) -> datetime | None:
         candidates: list[datetime] = []
@@ -148,6 +152,8 @@ class LicenseService:
             return False
         try:
             pub_key = serialization.load_pem_public_key(pem.encode("utf-8"))
+            if getattr(pub_key, "key_size", 0) < 2048:
+                return False
             sig = base64.b64decode(signature_b64)
             pub_key.verify(
                 sig,

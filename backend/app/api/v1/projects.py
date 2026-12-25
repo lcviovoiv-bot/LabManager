@@ -142,7 +142,7 @@ def submit_progress_report(
         project_id=req.projectId,
         period=req.period,
         content=req.content,
-        usages=[{"materialId": u.materialId, "quantity": u.quantity} for u in req.usages],
+        usages=[{"materialId": u.materialId, "quantity": u.quantity, "unit": u.unit} for u in req.usages],
     )
     return ok(data)
 

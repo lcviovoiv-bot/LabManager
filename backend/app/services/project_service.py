@@ -157,6 +157,11 @@ class ProjectService:
         if proj.status in ("CLOSED", "TERMINATED"):
             raise AppError(409, 40901, "已结题或终止的课题为只读归档态，禁止新增实验数据")
 
+        if file_object_key:
+            key_clean = file_object_key.strip()
+            if ".." in key_clean or (key_clean.startswith("group_") and not key_clean.startswith(f"group_{group_id}/")):
+                raise AppError(403, 40301, "越权拦截：实验数据引用的文件对象不属于当前课题组")
+
         digest = hashlib.sha256(f"{group_id}:{project_id}:{batch_label}:{payload_text}".encode("utf-8")).hexdigest()
         data = ExperimentData(
             group_id=group_id,
@@ -262,6 +267,7 @@ class ProjectService:
                 source="PROGRESS_REPORT",
                 operator_id=author_id,
                 ref_id=report.id,
+                unit=u.get("unit"),
             )
             deductions.append(res)
 
@@ -323,6 +329,8 @@ class ProjectService:
         rep = db.execute(
             select(ProgressReport).where(ProgressReport.id == report_id, ProgressReport.group_id == group_id)
         ).scalar_one_or_none()
+        if rep is not None and rep.author_id == reviewer_id:
+            raise AppError(403, 40301, "严禁自评：进展报告作者不可给自己评分或批注")
         if rep is None:
             raise AppError(404, 40401, "进展报告不存在或不属于当前课题组")
         if score is not None and (Decimal(str(score)) < 0 or Decimal(str(score)) > Decimal("100")):

@@ -179,20 +179,6 @@ class StockService:
         only_available: bool = False,
     ) -> list[dict[str, Any]]:
         today = today_business_date()
-        # Lazily mark newly expired batches as status=3 so reports and lists agree
-        expired_update = (
-            update(StockBatch)
-            .where(
-                StockBatch.group_id == group_id,
-                StockBatch.status == 1,
-                StockBatch.expire_date < today,
-            )
-            .values(status=3)
-        )
-        if expired_update is not None:
-            db.execute(expired_update)
-            db.commit()
-
         stmt = (
             select(StockBatch, Material)
             .join(Material, Material.id == StockBatch.material_id)
@@ -218,7 +204,7 @@ class StockService:
                 "inDate": b.in_date.isoformat(),
                 "expireDate": b.expire_date.isoformat(),
                 "isExpired": b.expire_date < today,
-                "status": b.status,
+                "status": 3 if (b.status == 1 and b.expire_date < today) else b.status,
             }
             for b, m in rows
         ]
@@ -247,6 +233,7 @@ class StockService:
             return data
 
         key = key_raw[:64] if len(key_raw) <= 64 else __import__("hashlib").sha256(key_raw.encode()).hexdigest()
+        req_fp = f"{material_id}:{q2(quantity)}:{operator_id}"
         cached = db.execute(
             select(StockIdempotency).where(
                 StockIdempotency.group_id == group_id,
@@ -255,6 +242,9 @@ class StockService:
         ).scalar_one_or_none()
         if cached is not None:
             data = json.loads(cached.result_json)
+            stored_fp = data.pop("_requestFingerprint", None)
+            if stored_fp is not None and stored_fp != req_fp:
+                raise AppError(409, 40901, "幂等键冲突：该 Idempotency-Key 已被不同参数或用户的领用请求占用")
             data["idempotentReplay"] = True
             return data
 
@@ -266,11 +256,12 @@ class StockService:
             source="DIRECT_CLAIM",
             operator_id=operator_id,
         )
+        stored_payload = {**data, "_requestFingerprint": req_fp}
         db.add(
             StockIdempotency(
                 group_id=group_id,
                 idempotency_key=key,
-                result_json=json.dumps(data, ensure_ascii=False),
+                result_json=json.dumps(stored_payload, ensure_ascii=False),
             )
         )
         try:
@@ -286,6 +277,9 @@ class StockService:
             ).scalar_one_or_none()
             if winner is not None:
                 cached_data = json.loads(winner.result_json)
+                stored_fp = cached_data.pop("_requestFingerprint", None)
+                if stored_fp is not None and stored_fp != req_fp:
+                    raise AppError(409, 40901, "幂等键冲突：该 Idempotency-Key 已被不同参数或用户的领用请求占用")
                 cached_data["idempotentReplay"] = True
                 return cached_data
             raise AppError(409, 40901, "重复领用请求已拦截，请稍后重试")
@@ -343,8 +337,9 @@ class StockService:
         operator_id: int,
         ref_id: int | None = None,
         existing_usage: StockUsage | None = None,
+        unit: str | None = None,
     ) -> dict[str, Any]:
-        """按 FEFO（先到期先出）跨批次原子扣减库存。调用方负责最终 commit。"""
+        """按 FEFO（先到期先出）跨批次原子扣减库存。支持基准单位与包装单位按 pack_size 换算。调用方负责最终 commit。"""
         req_qty = q2(quantity)
         if req_qty <= Decimal("0.00"):
             raise AppError(400, 40001, "领用数量必须大于 0")
@@ -354,6 +349,22 @@ class StockService:
         ).scalar_one_or_none()
         if mat is None:
             raise AppError(404, 40401, "物料不存在或不属于当前课题组")
+
+        # Unit conversion: match base_unit or pack units via Material.pack_size
+        if unit and unit.strip():
+            u_clean = unit.strip()
+            if u_clean.lower() != mat.base_unit.strip().lower():
+                if u_clean.upper() in {"瓶", "盒", "袋", "箱", "支", "包", "PACK", "BOTTLE", "BOX"}:
+                    pack_sz = q2(mat.pack_size or Decimal("1.00"))
+                    if pack_sz <= Decimal("0.00"):
+                        raise AppError(400, 40001, f"物料【{mat.name}】未配置有效包装换算规格 pack_size")
+                    req_qty = q2(req_qty * pack_sz)
+                else:
+                    raise AppError(
+                        400,
+                        40001,
+                        f"领用单位 {u_clean} 与物料【{mat.name}】基准单位 {mat.base_unit} 不匹配",
+                    )
 
         is_controlled = mat.hazard_level >= 2
         if is_controlled and source == "PROGRESS_REPORT":
@@ -609,6 +620,18 @@ class StockService:
                     )
                 )
                 if res.rowcount == 1:
+                    db.add(
+                        StockUsage(
+                            group_id=group_id,
+                            material_id=usage.material_id,
+                            batch_id=b.id,
+                            quantity=take,
+                            source="STOCKTAKE",
+                            usage_status="DEDUCTED",
+                            ref_id=usage.id,
+                            operator_id=operator_id,
+                        )
+                    )
                     need = q2(need - take)
                     claimed_qty = q2(claimed_qty + take)
 

@@ -135,8 +135,18 @@
 
       <!-- Tab 2: 扫码/快捷领用试剂 -->
       <div v-if="activeTab === 2" style="padding: 12px">
-        <van-cell-group inset title="试剂瓶二维码即时领用（管控试剂强制）">
-          <van-field v-model="claim.materialId" type="digit" label="物料 ID" placeholder="扫码填入或输入 ID" />
+        <van-cell-group inset title="试剂瓶二维码即时领用（管控试剂强制审批）">
+          <van-field
+            v-model="claim.batchCode"
+            label="批次二维码"
+            placeholder="输入或扫码 LM-B{物料ID}-..."
+            @update:model-value="onBatchCodeInput"
+          >
+            <template #button>
+              <van-button size="small" type="primary" plain @click="scanBatchQr">扫码</van-button>
+            </template>
+          </van-field>
+          <van-field v-model="claim.materialId" type="digit" label="物料 ID" placeholder="扫码自动填入或手动输入 ID" />
           <van-field v-model="claim.quantity" type="number" label="领用量" placeholder="基准单位（mL/g/支）" />
           <div style="padding: 12px">
             <van-button type="primary" block :disabled="licenseReadOnly" @click="submitDirectClaim">
@@ -193,7 +203,45 @@ const voucher = reactive({
   sourceChannel: 'EINVOICE',
   duplicateWarning: false
 })
-const claim = reactive({ materialId: '', quantity: '' })
+const claim = reactive({ batchCode: '', materialId: '', quantity: '' })
+
+function onBatchCodeInput(val: string) {
+  const m = /LM-B(\d+)-/i.exec((val || '').trim())
+  if (m && m[1]) {
+    claim.materialId = m[1]
+  }
+}
+
+async function scanBatchQr() {
+  const Detector = (window as any).BarcodeDetector
+  if (!Detector) {
+    showToast('当前浏览器不支持原生扫码，请直接粘贴或输入批次号 LM-B{ID}-...')
+    return
+  }
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.setAttribute('capture', 'environment')
+  input.onchange = async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      const bitmap = await createImageBitmap(file)
+      const detector = new Detector({ formats: ['qr_code'] })
+      const codes = await detector.detect(bitmap)
+      if (codes.length > 0 && codes[0].rawValue) {
+        claim.batchCode = String(codes[0].rawValue)
+        onBatchCodeInput(claim.batchCode)
+        showSuccessToast('二维码识别成功')
+      } else {
+        showFailToast('未检测到有效二维码，请重试或手动输入')
+      }
+    } catch {
+      showFailToast('二维码解析失败，请手动输入批次号或物料 ID')
+    }
+  }
+  input.click()
+}
 let claimIdemKey = ''
 
 const currentRole = computed(() => {

@@ -29,10 +29,10 @@ _WEAK_PASSWORDS = {
 
 
 def validate_password_strength(password: str, username: str = "") -> str:
-    """Enforce strong password policy for user creation / password changes."""
+    """Enforce strong password policy for user creation / password changes (with BCrypt 72-byte cap)."""
     pwd = password or ""
-    if len(pwd) < 10 or len(pwd) > 128:
-        raise AppError(400, 40001, "密码长度必须为 10~128 个字符")
+    if len(pwd) < 10 or len(pwd) > 72 or len(pwd.encode("utf-8")) > 72:
+        raise AppError(400, 40001, "密码长度必须为 10~72 字节")
     if not any(ch.isalpha() for ch in pwd) or not any(ch.isdigit() for ch in pwd):
         raise AppError(400, 40001, "密码必须同时包含字母和数字")
     lower = pwd.lower()

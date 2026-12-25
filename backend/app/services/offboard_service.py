@@ -5,7 +5,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models.finance import PurchaseRequest, Reimbursement
+from app.models.ext import Instrument
+from app.models.finance import Fund, PurchaseRequest, Reimbursement
 from app.models.lab import Material, Project, Reservation, StockUsage
 
 
@@ -61,6 +62,21 @@ class OffboardService:
             )
         ).scalar_one()
 
+        managed_instruments = db.execute(
+            select(func.count(Instrument.id)).where(
+                Instrument.group_id == group_id,
+                Instrument.manager_id == member_user_id,
+                Instrument.status != "DISABLED",
+            )
+        ).scalar_one()
+
+        owned_funds = db.execute(
+            select(func.count(Fund.id)).where(
+                Fund.group_id == group_id,
+                Fund.owner_id == member_user_id,
+            )
+        ).scalar_one()
+
         items = [
             {
                 "key": "activeProjects",
@@ -86,6 +102,12 @@ class OffboardService:
                 "blockingCount": int(pending_hazardous),
                 "passed": pending_hazardous == 0,
             },
+            {
+                "key": "managedAssets",
+                "label": "名下在用仪器与经费责任人移交",
+                "blockingCount": int(managed_instruments + owned_funds),
+                "passed": (managed_instruments + owned_funds) == 0,
+            },
         ]
         can_offboard = all(it["passed"] for it in items)
         return {
@@ -96,5 +118,7 @@ class OffboardService:
             "pendingReimbursementsOrPurchases": int(pending_reimbs + pending_purchases),
             "activeInstrumentReservations": int(active_reservations),
             "unreconciledHazardousClaims": int(pending_hazardous),
+            "managedInstruments": int(managed_instruments),
+            "ownedFunds": int(owned_funds),
             "items": items,
         }

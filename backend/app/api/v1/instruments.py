@@ -13,7 +13,7 @@ from app.api.deps import (
     require_writable_license,
 )
 from app.core.database import get_db
-from app.core.exceptions import ok
+from app.core.exceptions import AppError, ok
 from app.services.instrument_service import InstrumentService
 
 router = APIRouter(tags=["Instruments"])
@@ -70,13 +70,38 @@ class UpdateInstrumentStatusRequest(BaseModel):
     status: str = Field(min_length=1, max_length=24)
 
 
+from app.models.ext import Instrument
+from app.models.lab import Reservation
+
+
+def _assert_instrument_manager_or_admin(db: Session, ctx: TenantContext, instrument_id: int) -> None:
+    if ctx.role_code in ("PI", "GROUP_ADMIN"):
+        return
+    inst = db.get(Instrument, instrument_id)
+    if inst is not None and inst.group_id == ctx.group_id and inst.manager_id == ctx.user.user_id:
+        return
+    raise AppError(403, 40301, "权限不足：仅课题组管理员或该仪器负责人可执行此操作")
+
+
+def _assert_reservation_manager_or_admin(db: Session, ctx: TenantContext, resv_id: int) -> None:
+    if ctx.role_code in ("PI", "GROUP_ADMIN"):
+        return
+    resv = db.get(Reservation, resv_id)
+    if resv is not None:
+        inst = db.get(Instrument, resv.instrument_id)
+        if inst is not None and inst.group_id == ctx.group_id and inst.manager_id == ctx.user.user_id:
+            return
+    raise AppError(403, 40301, "权限不足：仅课题组管理员或该仪器负责人可审批预约")
+
+
 @router.post("/instruments/{instrument_id}/status", dependencies=[Depends(require_writable_license)])
 def update_instrument_status(
     instrument_id: int,
     req: UpdateInstrumentStatusRequest,
-    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
+    _assert_instrument_manager_or_admin(db, ctx, instrument_id)
     return ok(InstrumentService.update_instrument_status(db, ctx.group_id, instrument_id, req.status))
 
 
@@ -113,9 +138,10 @@ class RejectReservationRequest(BaseModel):
 @router.post("/reservations/{resv_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_reservation(
     resv_id: int,
-    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
+    _assert_reservation_manager_or_admin(db, ctx, resv_id)
     return ok(InstrumentService.approve_reservation(db, ctx.group_id, resv_id, ctx.user.user_id))
 
 
@@ -123,9 +149,10 @@ def approve_reservation(
 def reject_reservation(
     resv_id: int,
     req: RejectReservationRequest | None = None,
-    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
+    _assert_reservation_manager_or_admin(db, ctx, resv_id)
     return ok(
         InstrumentService.reject_reservation(
             db, ctx.group_id, resv_id, ctx.user.user_id, reason=(req.reason if req else "")

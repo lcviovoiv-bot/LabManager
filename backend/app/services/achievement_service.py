@@ -126,6 +126,11 @@ class AchievementService:
             if proj is None:
                 raise AppError(404, 40401, "关联课题不存在或不属于当前课题组")
 
+        if file_object_key:
+            key_clean = file_object_key.strip()
+            if ".." in key_clean or (key_clean.startswith("group_") and not key_clean.startswith(f"group_{group_id}/")):
+                raise AppError(403, 40301, "越权拦截：成果附件引用的文件对象不属于当前课题组")
+
         dup = cls.check_duplicate(db, group_id, identifier=identifier, title=title)
         if dup["duplicate"]:
             raise AppError(409, 40901, f"成果查重拦截：{dup['reason']}")

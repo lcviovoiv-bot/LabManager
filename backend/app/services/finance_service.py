@@ -115,6 +115,8 @@ class FinanceService:
         total = q2(total_amount)
         if total <= Decimal("0.00"):
             raise AppError(400, 40001, "经费总额必须大于 0")
+        if start_date is not None and end_date is not None and end_date < start_date:
+            raise AppError(400, 40001, "经费结束日期不能早于开始日期")
         fund = Fund(
             group_id=group_id,
             fund_code=fund_code.strip(),

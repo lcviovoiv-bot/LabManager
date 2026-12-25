@@ -4,12 +4,15 @@ import csv
 import hashlib
 import io
 import json
+import os
+import tempfile
 import zipfile
 from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -483,13 +486,16 @@ def export_group_archive(
         ),
     }
 
-    # Collect current-version binary files (bounded to prevent OOM on huge archives)
+    # Stream CSVs and current-version binary files directly into a temp ZIP file to avoid 500MB RAM OOM
     from app.services.file_service import _storage_root
 
     storage_root = _storage_root().resolve()
-    file_blobs: dict[str, bytes] = {}
     total_bytes = 0
+    files_included = 0
     max_archive_bytes = 500 * 1024 * 1024
+    sha256_map: dict[str, str] = {
+        name: hashlib.sha256(content).hexdigest() for name, content in csv_entries.items()
+    }
     file_objs = db.execute(
         select(FileObject, FileVersion)
         .join(
@@ -498,27 +504,51 @@ def export_group_archive(
         )
         .where(FileObject.group_id == gid, FileObject.is_deleted == 0)
     ).all()
-    for fobj, ver in file_objs:
-        if total_bytes >= max_archive_bytes:
-            break
-        p = (storage_root / ver.object_key).resolve()
-        if not p.is_relative_to(storage_root):
-            continue
-        if p.exists() and p.is_file():
-            data = p.read_bytes()
-            safe_archive_name = f"{fobj.id}_v{fobj.current_version}_{PathName(fobj.file_name)}"
-            file_blobs[f"files/{safe_archive_name}"] = data
-            total_bytes += len(data)
 
-    all_entries = {**csv_entries, **file_blobs}
-    manifest = {
-        "groupId": gid,
-        "exportedAt": datetime.now(timezone.utc).isoformat(),
-        "exportedBy": ctx.user.username,
-        "entryCount": len(all_entries),
-        "filesIncluded": len(file_blobs),
-        "sha256": {name: hashlib.sha256(content).hexdigest() for name, content in sorted(all_entries.items())},
-    }
+    fd, tmp_zip_path = tempfile.mkstemp(prefix=f"lm-archive-g{gid}-", suffix=".zip")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, content in csv_entries.items():
+                zf.writestr(name, content)
+            for fobj, ver in file_objs:
+                if total_bytes >= max_archive_bytes:
+                    break
+                p = (storage_root / ver.object_key).resolve()
+                if not p.is_relative_to(storage_root):
+                    continue
+                if p.exists() and p.is_file():
+                    fsize = p.stat().st_size
+                    if total_bytes + fsize > max_archive_bytes:
+                        continue
+                    safe_archive_name = f"files/{fobj.id}_v{fobj.current_version}_{PathName(fobj.file_name)}"
+                    h = hashlib.sha256()
+                    with p.open("rb") as fp:
+                        while True:
+                            chunk = fp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    zf.write(p, arcname=safe_archive_name)
+                    sha256_map[safe_archive_name] = h.hexdigest()
+                    total_bytes += fsize
+                    files_included += 1
+
+            manifest = {
+                "groupId": gid,
+                "exportedAt": datetime.now(timezone.utc).isoformat(),
+                "exportedBy": ctx.user.username,
+                "entryCount": len(sha256_map),
+                "filesIncluded": files_included,
+                "sha256": dict(sorted(sha256_map.items())),
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+    except Exception:
+        try:
+            os.unlink(tmp_zip_path)
+        except OSError:
+            pass
+        raise
 
     db.add(
         SysAuditLog(
@@ -527,23 +557,16 @@ def export_group_archive(
             action="GROUP_ARCHIVE_EXPORT",
             resource_type="GROUP_ARCHIVE",
             resource_id=str(gid),
-            detail=json.dumps({"filesIncluded": len(file_blobs), "totalBytes": total_bytes}, ensure_ascii=False),
+            detail=json.dumps({"filesIncluded": files_included, "totalBytes": total_bytes}, ensure_ascii=False),
         )
     )
     db.commit()
 
-    zip_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, content in csv_entries.items():
-            zf.writestr(name, content)
-        for name, content in file_blobs.items():
-            zf.writestr(name, content)
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
-
-    return Response(
-        content=zip_buf.getvalue(),
+    return FileResponse(
+        path=tmp_zip_path,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="group-{gid}-archive.zip"'},
+        filename=f"group-{gid}-archive.zip",
+        background=BackgroundTask(lambda path=tmp_zip_path: os.path.exists(path) and os.unlink(path)),
     )
 
 

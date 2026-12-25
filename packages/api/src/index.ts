@@ -164,3 +164,21 @@ export function createApiClient(adapter: AuthStorageAdapter, baseURL = "/api/v1"
 
   return { http, downloadWithAuth };
 }
+
+/**
+ * Normalize backend LicenseStatus payload into canonical camelCase fields.
+ */
+export function normalizeLicenseStatus(raw: Record<string, any> | null | undefined) {
+  const d = raw || {};
+  return {
+    status: String(d.status ?? "UNACTIVATED"),
+    readOnly: Boolean(d.readOnly ?? d.read_only ?? false),
+    reason: String(d.reason ?? ""),
+    licenseId: d.licenseId ?? d.license_id ?? null,
+    instanceName: d.instanceName ?? d.institution_name ?? null,
+    validUntil: d.validUntil ?? d.expire_at ?? null,
+    daysRemaining: typeof d.daysRemaining === "number" ? d.daysRemaining : null,
+    maxGroups: d.maxGroups ?? d.max_groups ?? null,
+    maxUsers: d.maxUsers ?? d.max_users ?? null,
+  };
+}

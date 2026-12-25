@@ -110,9 +110,13 @@ def seed_database(
     created_superadmin = False
     if db.query(SysUser).filter_by(username="superadmin").first() is None:
         pwd = superadmin_password or settings.INITIAL_SUPERADMIN_PASSWORD
-        if not pwd or len(pwd) < 12:
+        if not pwd or len(pwd) < 12 or len(pwd.encode("utf-8")) > 72:
             raise RuntimeError(
-                "INITIAL_SUPERADMIN_PASSWORD (>=12 chars) must be set to seed superadmin account (Fail-Fast)."
+                "INITIAL_SUPERADMIN_PASSWORD (12~72 bytes) must be set to seed superadmin account (Fail-Fast)."
+            )
+        if not any(ch.isalpha() for ch in pwd) or not any(ch.isdigit() for ch in pwd) or "123456" in pwd or "password" in pwd.lower():
+            raise RuntimeError(
+                "INITIAL_SUPERADMIN_PASSWORD must contain letters and digits and avoid weak patterns (Fail-Fast)."
             )
         db.add(
             SysUser(
