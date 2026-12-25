@@ -24,7 +24,7 @@ export const useSessionStore = defineStore('session', {
       return state.groups.find((g) => g.groupId === state.currentGroupId)
     },
     roleCode(): string {
-      return this.currentMembership?.roleCode || ''
+      return this.currentMembership?.roleCode || localStorage.getItem('lm_role_code') || ''
     },
     currentGroupName(): string {
       return this.currentMembership?.groupName || ''
@@ -115,6 +115,10 @@ export const useSessionStore = defineStore('session', {
     switchGroup(groupId: number) {
       this.currentGroupId = groupId
       localStorage.setItem('lm_current_group_id', String(groupId))
+      const m = this.groups.find((g) => g.groupId === groupId)
+      if (m?.roleCode) {
+        localStorage.setItem('lm_role_code', m.roleCode)
+      }
       void this.refreshLicenseStatus()
     },
     async changePassword(oldPassword: string, newPassword: string) {
@@ -129,8 +133,8 @@ export const useSessionStore = defineStore('session', {
     },
     async logout() {
       try {
-        if (this.refreshToken) {
-          await http.post('/auth/logout', { refreshToken: this.refreshToken })
+        if (this.accessToken || this.refreshToken) {
+          await http.post('/auth/logout', { refreshToken: this.refreshToken || null })
         }
       } finally {
         this.accessToken = ''
@@ -143,7 +147,9 @@ export const useSessionStore = defineStore('session', {
         this.licenseReadOnly = false
         this.licenseStatus = 'ACTIVE'
         this.licenseReason = ''
-        localStorage.clear()
+        for (const k of ['lm_access_token', 'lm_refresh_token', 'lm_user_id', 'lm_real_name', 'lm_super_admin', 'lm_current_group_id', 'lm_role_code']) {
+          localStorage.removeItem(k)
+        }
       }
     }
   }

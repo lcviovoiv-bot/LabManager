@@ -1,10 +1,10 @@
 <template>
-  <div>
+  <div class="lm-page">
     <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M6 采购管理（≥¥5,000 强制 3 家比价 · 审批冻结预算 · 执行状态流转）</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">采购管理（≥¥5,000 强制 3 家比价 · 审批冻结预算 · 执行状态流转）</h2>
+          <div class="lm-panel-actions">
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="createDialog = true">发起采购申请</el-button>
             <el-button size="small" @click="load">刷新列表</el-button>
           </div>

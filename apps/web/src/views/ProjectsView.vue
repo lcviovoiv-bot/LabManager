@@ -1,9 +1,9 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M4 课题管理与周期进展报告</span>
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">课题管理与周期进展报告</h2>
           <el-button v-if="session.canManageMember" type="primary" size="small" :disabled="session.licenseReadOnly" @click="createDialog = true">
             新建课题
           </el-button>
@@ -136,7 +136,7 @@
             <el-button type="danger" link @click="progressForm.usages.splice(idx, 1)">删除</el-button>
           </div>
           <el-button size="small" @click="progressForm.usages.push({ materialId: undefined, quantity: 1 })">添加耗材行</el-button>
-          <div style="color: #64748b; font-size: 12px; margin-top: 4px">管控试剂（易制毒/易制爆）不可通过周报扣减，请走扫码即时领用。</div>
+          <div class="lm-muted" style="margin-top: 4px">管控试剂（易制毒/易制爆）不可通过周报扣减，请走扫码即时领用。</div>
         </el-form-item>
       </el-form>
       <template #footer>

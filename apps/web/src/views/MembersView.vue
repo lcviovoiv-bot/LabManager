@@ -1,10 +1,10 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M3 课题组成员与离组清退</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">课题组成员与离组清退</h2>
+          <div class="lm-panel-actions">
             <el-button v-if="session.canManageMember" type="primary" size="small" :disabled="session.licenseReadOnly" @click="openAddMember">
               新增 / 邀请成员
             </el-button>

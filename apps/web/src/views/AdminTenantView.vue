@@ -1,14 +1,13 @@
 <template>
-  <div>
+  <div class="lm-page">
     <el-alert
       v-if="!session.superAdmin"
       type="error"
       :closable="false"
       title="仅实例级超级管理员可访问租户初始化与用户管理页面"
-      style="margin-bottom: 16px"
     />
     <template v-else>
-      <el-card header="License 配额概览" style="margin-bottom: 16px">
+      <el-card header="License 配额概览">
         <el-descriptions :column="4" border>
           <el-descriptions-item label="授权课题组上限">{{ quota.maxGroups ?? '不限' }}</el-descriptions-item>
           <el-descriptions-item label="当前课题组数">{{ quota.currentGroups }}</el-descriptions-item>
@@ -17,10 +16,10 @@
         </el-descriptions>
       </el-card>
 
-      <el-card style="margin-bottom: 16px">
+      <el-card>
         <template #header>
-          <div style="display: flex; justify-content: space-between; align-items: center">
-            <span>课题组管理（建组并指定 PI）</span>
+          <div class="lm-panel-head">
+            <h2 class="lm-panel-title">课题组管理（建组并指定 PI）</h2>
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="groupDialog = true">新建课题组</el-button>
           </div>
         </template>
@@ -54,8 +53,8 @@
 
       <el-card>
         <template #header>
-          <div style="display: flex; justify-content: space-between; align-items: center">
-            <span>用户管理（创建用户 / 重置密码）</span>
+          <div class="lm-panel-head">
+            <h2 class="lm-panel-title">用户管理（创建用户 / 重置密码）</h2>
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="userDialog = true">创建用户</el-button>
           </div>
         </template>

@@ -1,10 +1,10 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M7 仪器设备与跨组共享预约</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">仪器设备与跨组共享预约</h2>
+          <div class="lm-panel-actions">
             <el-button v-if="session.canManageMember" size="small" :disabled="session.licenseReadOnly" @click="instDialog = true">登记仪器</el-button>
             <el-button type="primary" size="small" @click="load">刷新</el-button>
           </div>

@@ -18,7 +18,9 @@ const client = createApiClient({
     }
   },
   clearAuth: () => {
-    localStorage.clear()
+    for (const k of ['lm_access_token', 'lm_refresh_token', 'lm_user_id', 'lm_real_name', 'lm_super_admin', 'lm_current_group_id', 'lm_role_code']) {
+      localStorage.removeItem(k)
+    }
     if (window.location.pathname !== '/login') {
       window.location.href = '/login'
     }

@@ -1,6 +1,6 @@
 <template>
-  <div>
-    <el-card v-if="session.superAdmin" header="M11 离线授权激活（宿主机硬件指纹绑定）" style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card v-if="session.superAdmin" header="离线授权激活（宿主机硬件指纹绑定）">
       <el-descriptions :column="2" border style="margin-bottom: 16px">
         <el-descriptions-item label="宿主机机器码">{{ machineCode || '未读取' }}</el-descriptions-item>
         <el-descriptions-item label="授权状态">{{ licenseStatus?.status || 'UNLICENSED' }}</el-descriptions-item>
@@ -48,8 +48,8 @@
       </el-form>
     </el-card>
 
-    <el-card v-if="!session.superAdmin" header="M12 课题组全量数据归档导出（防数据锁定）">
-      <p style="color: #64748b; margin-top: 0">
+    <el-card v-if="!session.superAdmin" header="课题组全量数据归档导出（防数据锁定）">
+      <p class="lm-muted" style="margin-top: 0">
         支持一键导出本课题组全部课题、进展、实验数据正文、三态预算流水、报销、采购比价、耗材批次/领用、仪器预约、公告、交接单、审计日志 CSV 与文件原件，并附带 SHA256 清单
         manifest.json（ZIP）。即使系统授权到期进入只读模式，本功能仍永久开放（仅 PI / GROUP_ADMIN 可导出）。
       </p>

@@ -1,10 +1,10 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M5 三态预算科目看板（预算 / 冻结 / 已用 / 可用）</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">三态预算科目看板（预算 / 冻结 / 已用 / 可用）</h2>
+          <div class="lm-panel-actions">
             <el-button v-if="session.canManageBudget" size="small" :disabled="session.licenseReadOnly" @click="fundDialog = true">新建经费</el-button>
             <el-button v-if="session.canManageBudget" size="small" :disabled="session.licenseReadOnly" @click="budgetDialog = true">新增预算科目</el-button>
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="reimbDialog = true">发起报销（数电票直读）</el-button>
@@ -16,37 +16,39 @@
       <el-table :data="budgets" size="small" empty-text="暂无预算科目">
         <el-table-column prop="fundName" label="所属经费" />
         <el-table-column prop="category" label="预算科目" width="110" />
-        <el-table-column prop="budgetAmount" label="预算总额" width="110" />
-        <el-table-column prop="frozenAmount" label="采购冻结" width="110" />
-        <el-table-column prop="usedAmount" label="已核销" width="110" />
-        <el-table-column prop="availableAmount" label="可用余额" width="110" />
-        <el-table-column label="执行率" width="150">
-          <template #default="{ row }">
-            <el-progress
-              :percentage="Math.min(100, Number(row.executionRatePct || 0))"
-              :status="Number(row.executionRatePct) >= 80 ? 'warning' : ''"
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="170">
-          <template #default="{ row }">
-            <el-button type="primary" link size="small" @click="openLedger(row)">流水</el-button>
-            <el-button
-              v-if="session.canManageBudget"
-              type="warning"
-              link
-              size="small"
-              :disabled="session.licenseReadOnly || Number(row.frozenAmount) <= 0"
-              @click="openUnfreeze(row)"
-            >手动解冻</el-button>
-          </template>
-        </el-table-column>
+        <template v-if="session.isApprover">
+          <el-table-column prop="budgetAmount" label="预算总额" width="110" />
+          <el-table-column prop="frozenAmount" label="采购冻结" width="110" />
+          <el-table-column prop="usedAmount" label="已核销" width="110" />
+          <el-table-column prop="availableAmount" label="可用余额" width="110" />
+          <el-table-column label="执行率" width="150">
+            <template #default="{ row }">
+              <el-progress
+                :percentage="Math.min(100, Number(row.executionRatePct || 0))"
+                :status="Number(row.executionRatePct) >= 80 ? 'warning' : ''"
+              />
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="170">
+            <template #default="{ row }">
+              <el-button type="primary" link size="small" @click="openLedger(row)">流水</el-button>
+              <el-button
+                v-if="session.canManageBudget"
+                type="warning"
+                link
+                size="small"
+                :disabled="session.licenseReadOnly || Number(row.frozenAmount) <= 0"
+                @click="openUnfreeze(row)"
+              >手动解冻</el-button>
+            </template>
+          </el-table-column>
+        </template>
       </el-table>
     </el-card>
 
     <el-card>
       <template #header>
-        <span>报销单与影子账流水（支持核销 / 打款 / 红字冲正）</span>
+        <h2 class="lm-panel-title">报销单与影子账流水（支持核销 / 打款 / 红字冲正）</h2>
       </template>
       <el-table :data="reimbursements" size="small" empty-text="暂无报销单">
         <el-table-column prop="id" label="单号" width="70" />
@@ -231,7 +233,7 @@ const linkablePurchases = computed(() =>
 async function load() {
   try {
     const [fRes, bRes, rRes, pRes]: any = await Promise.all([
-      http.get('/funds'),
+      session.isApprover ? http.get('/funds') : Promise.resolve({ data: [] }),
       http.get('/budget-items'),
       http.get('/reimbursements'),
       http.get('/purchases')

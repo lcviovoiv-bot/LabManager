@@ -1,10 +1,10 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M2 组内共享文件（版本管理 · 动态水印预览 · 鉴权下载 · 回收站）</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">组内共享文件（版本管理 · 动态水印预览 · 鉴权下载 · 回收站）</h2>
+          <div class="lm-panel-actions">
             <el-button size="small" :disabled="session.licenseReadOnly" @click="folderDialog = true">新建文件夹</el-button>
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="uploadDialog = true">上传文件</el-button>
             <el-button size="small" @click="loadAll">刷新</el-button>
@@ -15,7 +15,7 @@
       <el-tabs v-model="activeTab" @tab-change="onTabChange">
         <el-tab-pane label="文件列表" name="files">
           <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px">
-            <span style="color: #64748b; font-size: 13px">目录筛选：</span>
+            <span class="lm-muted">目录筛选：</span>
             <el-select v-model="selectedFolderId" clearable placeholder="全部文件" style="width: 220px" @change="loadFiles">
               <el-option v-for="f in folders" :key="f.id" :label="f.name" :value="f.id" />
             </el-select>
@@ -95,7 +95,7 @@
     </el-dialog>
 
     <el-dialog v-model="previewDialog" :title="`水印预览：${previewData?.fileName || ''}`" width="860px" top="5vh">
-      <div v-if="previewData" style="position: relative; min-height: 420px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden; background: #f8fafc">
+      <div v-if="previewData" style="position: relative; min-height: 420px; border: 1px solid var(--lm-border-subtle); border-radius: var(--lm-radius-control); overflow: hidden; background: var(--lm-bg-subtle)">
         <img
           v-if="isImageFile(previewData)"
           :src="previewData.inlinePreviewUrl"
@@ -106,7 +106,7 @@
           v-else
           :src="previewData.inlinePreviewUrl"
           :title="previewData.fileName"
-          style="width: 100%; height: 68vh; border: 0; background: #fff"
+          style="width: 100%; height: 68vh; border: 0; background: var(--lm-bg-surface)"
         />
         <div
           v-if="previewData.watermarkEnabled"
@@ -264,9 +264,10 @@ async function openPreview(row: any) {
 }
 
 async function downloadFile(row: any) {
-  if (!row) return
+  const fileId = row?.id ?? row?.fileId
+  if (!fileId) return
   try {
-    await downloadWithAuth(`/api/v1/files/${row.id}/download`, row.fileName)
+    await downloadWithAuth(`/api/v1/files/${fileId}/download`, row.fileName)
   } catch (err) {
     ElMessage.error(getErrorMessage(err, '下载失败'))
   }

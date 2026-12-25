@@ -1,10 +1,10 @@
 <template>
-  <div>
+  <div class="lm-page">
     <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M9 科研成果归档与报奖导出</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">科研成果归档与报奖导出</h2>
+          <div class="lm-panel-actions">
             <el-button size="small" :disabled="session.licenseReadOnly" @click="createDialog = true">登记科研成果</el-button>
             <el-button v-if="session.canManageMember" type="primary" size="small" @click="exportReport">一键导出报奖清单 CSV</el-button>
           </div>

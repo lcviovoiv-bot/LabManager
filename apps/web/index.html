@@ -3,6 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = localStorage.getItem('lm-color-scheme');
+        var m = document.querySelector('meta[name="color-scheme"]');
+        if (m && (s === 'light' || s === 'dark')) {
+          m.content = s;
+        }
+      } catch (e) {}
+    </script>
     <title>LabManager · 课题组科研管理系统</title>
   </head>
   <body>

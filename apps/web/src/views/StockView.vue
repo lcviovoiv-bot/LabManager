@@ -1,10 +1,10 @@
 <template>
-  <div>
-    <el-card style="margin-bottom: 16px">
+  <div class="lm-page">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M8 耗材试剂物料台账</span>
-          <div style="display: flex; gap: 8px">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">耗材试剂物料台账</h2>
+          <div class="lm-panel-actions">
             <el-button v-if="session.canManageMember" size="small" :disabled="session.licenseReadOnly" @click="materialDialog = true">新增物料主档</el-button>
             <el-button v-if="session.canManageMember" type="primary" size="small" :disabled="session.licenseReadOnly" @click="batchDialog = true">新批次入库（生成二维码）</el-button>
             <el-button type="success" size="small" :disabled="session.licenseReadOnly" @click="openClaim()">即时领用（FEFO）</el-button>
@@ -29,10 +29,10 @@
       </el-table>
     </el-card>
 
-    <el-card style="margin-bottom: 16px">
+    <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>批次库存与容器二维码标签</span>
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">批次库存与容器二维码标签</h2>
           <el-select v-model="batchFilterMaterialId" clearable placeholder="按物料筛选" size="small" style="width: 220px" @change="loadBatches">
             <el-option v-for="m in materials" :key="m.id" :label="m.name" :value="m.id" />
           </el-select>
@@ -135,7 +135,7 @@
     </el-dialog>
 
     <el-dialog v-model="labelDialog" :title="`容器标签：${labelBatch?.batchCode || ''}`" width="520px">
-      <div v-if="labelSvg" v-html="labelSvg" style="border: 1px solid #e2e8f0; padding: 8px; border-radius: 6px; text-align: center" />
+      <div v-if="labelSvg" v-html="labelSvg" style="border: 1px solid var(--lm-border-subtle); background: #fff; padding: 8px; border-radius: var(--lm-radius-control); text-align: center" />
       <template #footer>
         <el-button @click="labelDialog = false">关闭</el-button>
         <el-button type="primary" @click="printLabel">打印标签</el-button>

@@ -1,10 +1,10 @@
 <template>
-  <div>
+  <div class="lm-page">
     <el-card>
       <el-tabs v-model="activeTab">
         <el-tab-pane label="审批流配置" name="flows">
-          <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center">
-            <span style="color: #64748b; font-size: 13px">
+          <div class="lm-panel-head" style="margin-bottom: 12px">
+            <span class="lm-muted">
               支持多级节点、按金额条件（minAmount）、跳过申请人本人（skipSelf）与指定审批人（approverIds）。配置仅对后续新提交的审批单生效。
             </span>
             <el-button v-if="session.canConfigureFlow" type="primary" size="small" :disabled="session.licenseReadOnly" @click="openFlowEdit()">
@@ -41,8 +41,8 @@
         </el-tab-pane>
 
         <el-tab-pane label="请假申请与审批" name="leaves">
-          <div style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center">
-            <span style="color: #64748b; font-size: 13px">成员提交请假后进入审批流，管理角色（PI / GROUP_ADMIN）可审批，严禁自审。</span>
+          <div class="lm-panel-head" style="margin-bottom: 12px">
+            <span class="lm-muted">成员提交请假后进入审批流，管理角色（PI / GROUP_ADMIN）可审批，严禁自审。</span>
             <el-button type="primary" size="small" :disabled="session.licenseReadOnly" @click="leaveDialog = true">发起请假</el-button>
           </div>
           <el-table :data="leaves" size="small" empty-text="暂无请假记录">
@@ -70,7 +70,7 @@
         </el-tab-pane>
 
         <el-tab-pane label="审计日志" name="audit">
-          <div v-if="!session.canViewAudit" style="color: #64748b; padding: 12px 0">仅 PI（导师）可查看课题组审计日志。</div>
+          <div v-if="!session.canViewAudit" class="lm-muted" style="padding: 12px 0">仅 PI（导师）可查看课题组审计日志。</div>
           <template v-else>
             <div style="margin-bottom: 12px; display: flex; gap: 8px; align-items: center">
               <el-input v-model="auditAction" placeholder="按动作筛选，如 PURCHASE_APPROVE" style="width: 260px" size="small" />
@@ -100,7 +100,7 @@
         <el-form-item label="流程名称"><el-input v-model="flowForm.flowName" /></el-form-item>
         <el-form-item label="节点 JSON">
           <el-input v-model="flowForm.nodesText" type="textarea" :rows="9" />
-          <div style="color: #64748b; font-size: 12px; margin-top: 4px">
+          <div class="lm-muted" style="margin-top: 4px">
             示例：[{"roleCodes":["GROUP_ADMIN"],"skipSelf":true},{"roleCodes":["PI"],"minAmount":5000,"skipSelf":true}]
           </div>
         </el-form-item>
@@ -147,7 +147,7 @@ import { useSessionStore } from '../stores/session'
 const session = useSessionStore()
 const activeTab = ref('flows')
 const saving = ref(false)
-const bizTypes = ['PURCHASE', 'REIMBURSEMENT', 'LEAVE', 'RESERVATION', 'HANDOVER']
+const bizTypes = ['PURCHASE', 'REIMBURSEMENT', 'LEAVE', 'RESERVATION', 'HANDOVER', 'STOCK_CLAIM']
 
 const flows = ref<any[]>([])
 const flowDialog = ref(false)

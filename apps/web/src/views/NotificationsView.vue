@@ -1,10 +1,10 @@
 <template>
-  <div>
+  <div class="lm-page">
     <el-card>
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center">
-          <span>M10 消息通知中心</span>
-          <div style="display: flex; gap: 8px; align-items: center">
+        <div class="lm-panel-head">
+          <h2 class="lm-panel-title">消息通知中心</h2>
+          <div class="lm-panel-actions">
             <el-switch v-model="unreadOnly" active-text="仅看未读" @change="load" />
             <el-button size="small" :disabled="session.licenseReadOnly" @click="markAllRead">全部标记已读</el-button>
             <el-button size="small" @click="load">刷新</el-button>
