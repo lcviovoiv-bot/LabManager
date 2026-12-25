@@ -704,11 +704,11 @@ class FinanceService:
                 (Reimbursement.amount - Reimbursement.reversed_amount) >= amt,
             )
             .values(
-                reversed_amount=Reimbursement.reversed_amount + amt,
                 status=case(
                     (Reimbursement.reversed_amount + amt >= Reimbursement.amount, "REVERSED"),
                     else_=Reimbursement.status,
                 ),
+                reversed_amount=Reimbursement.reversed_amount + amt,
                 updated_at=now_naive,
             )
         )

@@ -458,11 +458,11 @@ class StockService:
                         StockBatch.remaining_qty >= take,
                     )
                     .values(
-                        remaining_qty=StockBatch.remaining_qty - take,
                         status=case(
-                            (StockBatch.remaining_qty - take <= Decimal("0.00"), 2),
+                            (StockBatch.remaining_qty <= take, 2),
                             else_=1,
                         ),
+                        remaining_qty=StockBatch.remaining_qty - take,
                     )
                 )
                 if res.rowcount == 1:
@@ -615,8 +615,8 @@ class StockService:
                     update(StockBatch)
                     .where(StockBatch.id == b.id, StockBatch.remaining_qty >= take)
                     .values(
+                        status=case((StockBatch.remaining_qty <= take, 2), else_=1),
                         remaining_qty=StockBatch.remaining_qty - take,
-                        status=case((StockBatch.remaining_qty - take <= Decimal("0.00"), 2), else_=1),
                     )
                 )
                 if res.rowcount == 1:
