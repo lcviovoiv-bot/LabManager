@@ -12,6 +12,12 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY backend /app/backend
 COPY db /app/db
 
+RUN addgroup --system labmanager && adduser --system --ingroup labmanager labmanager \
+    && mkdir -p /var/lib/labmanager/license /var/lib/labmanager/files \
+    && chown -R labmanager:labmanager /app /var/lib/labmanager
+
+USER labmanager
+
 WORKDIR /app/backend
 
 EXPOSE 8000

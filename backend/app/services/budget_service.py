@@ -30,14 +30,17 @@ class BudgetService:
 
     @staticmethod
     def _load_item(db: Session, group_id: int, budget_item_id: int) -> BudgetItem:
-        item = db.execute(
+        stmt = (
             select(BudgetItem)
             .where(
                 BudgetItem.id == budget_item_id,
                 BudgetItem.group_id == group_id,
             )
             .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
+        )
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
+        item = db.execute(stmt).scalar_one_or_none()
         if item is None:
             raise AppError(404, 40401, "预算科目不存在或不属于当前课题组")
         return item

@@ -106,6 +106,10 @@ def list_reservations(
     return ok(InstrumentService.list_reservations(db, ctx.group_id))
 
 
+class RejectReservationRequest(BaseModel):
+    reason: str = Field(default="")
+
+
 @router.post("/reservations/{resv_id}/approve", dependencies=[Depends(require_writable_license)])
 def approve_reservation(
     resv_id: int,
@@ -113,6 +117,20 @@ def approve_reservation(
     db: Session = Depends(get_db),
 ):
     return ok(InstrumentService.approve_reservation(db, ctx.group_id, resv_id, ctx.user.user_id))
+
+
+@router.post("/reservations/{resv_id}/reject", dependencies=[Depends(require_writable_license)])
+def reject_reservation(
+    resv_id: int,
+    req: RejectReservationRequest | None = None,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    return ok(
+        InstrumentService.reject_reservation(
+            db, ctx.group_id, resv_id, ctx.user.user_id, reason=(req.reason if req else "")
+        )
+    )
 
 
 @router.post("/reservations/{resv_id}/check-in", dependencies=[Depends(require_writable_license)])

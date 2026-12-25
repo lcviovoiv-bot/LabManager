@@ -164,3 +164,49 @@ def resolve_pending_reconcile(
         mode=(req.mode if req else None),
     )
     return ok(data, message="库存差异已盘点核销")
+
+
+class ControlledClaimReviewRequest(BaseModel):
+    reason: str = Field(default="", max_length=255)
+
+
+@router.get("/stock-usages/pending-approval")
+def list_pending_controlled_claims(
+    ctx: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+):
+    return ok(StockService.list_pending_controlled_claims(db, ctx.group_id))
+
+
+@router.post("/stock-usages/{usage_id}/approve", dependencies=[Depends(require_writable_license)])
+def approve_controlled_claim(
+    usage_id: int,
+    req: ControlledClaimReviewRequest | None = None,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = StockService.approve_controlled_claim(
+        db=db,
+        group_id=ctx.group_id,
+        usage_id=usage_id,
+        approver_id=ctx.user.user_id,
+        comment=(req.reason if req else ""),
+    )
+    return ok(data, message="管控试剂领用审批已处理")
+
+
+@router.post("/stock-usages/{usage_id}/reject", dependencies=[Depends(require_writable_license)])
+def reject_controlled_claim(
+    usage_id: int,
+    req: ControlledClaimReviewRequest | None = None,
+    ctx: TenantContext = Depends(require_roles("PI", "GROUP_ADMIN")),
+    db: Session = Depends(get_db),
+):
+    data = StockService.reject_controlled_claim(
+        db=db,
+        group_id=ctx.group_id,
+        usage_id=usage_id,
+        approver_id=ctx.user.user_id,
+        reason=(req.reason if req else ""),
+    )
+    return ok(data, message="管控试剂领用已驳回")

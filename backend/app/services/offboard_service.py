@@ -51,14 +51,13 @@ class OffboardService:
             )
         ).scalar_one()
 
-        # PENDING_RECONCILE shortages originate from soft-block normal consumables (hazard_level < 2),
-        # so filtering by hazard_level >= 2 previously hid every real discrepancy. Query all pending shortages.
+        # Check both PENDING_RECONCILE discrepancies and PENDING_APPROVAL controlled reagent claims
         pending_hazardous = db.execute(
             select(func.count(StockUsage.id))
             .where(
                 StockUsage.group_id == group_id,
                 StockUsage.operator_id == member_user_id,
-                StockUsage.usage_status == "PENDING_RECONCILE",
+                StockUsage.usage_status.in_(("PENDING_RECONCILE", "PENDING_APPROVAL")),
             )
         ).scalar_one()
 

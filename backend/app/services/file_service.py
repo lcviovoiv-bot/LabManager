@@ -34,8 +34,16 @@ def _safe_filename(name: str) -> str:
     return cleaned[:255]
 
 
+def _resolve_object_path(object_key: str) -> Path:
+    root = _storage_root().resolve()
+    candidate = (root / object_key).resolve()
+    if not candidate.is_relative_to(root):
+        raise AppError(400, 40001, "非法文件路径")
+    return candidate
+
+
 def _write_object(object_key: str, raw_bytes: bytes) -> Path:
-    dest = _storage_root() / object_key
+    dest = _resolve_object_path(object_key)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw_bytes)
     return dest
@@ -286,7 +294,7 @@ class FileService:
         ).scalar_one_or_none()
         if ver is None:
             raise AppError(404, 40401, "文件版本记录缺失")
-        path = _storage_root() / ver.object_key
+        path = _resolve_object_path(ver.object_key)
         if not path.exists():
             raise AppError(404, 40401, "底层存储文件已丢失")
         return fobj, ver, path.read_bytes()

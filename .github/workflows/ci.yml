@@ -55,6 +55,8 @@ jobs:
           alembic upgrade head
           alembic downgrade base
           alembic upgrade head
+      - name: Lint deployment shell scripts
+        run: bash -n deploy/scripts/*.sh
       - name: Run pytest (SQLite fast suite)
         working-directory: backend
         run: pytest -v

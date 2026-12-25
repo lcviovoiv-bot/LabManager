@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
-from urllib.parse import quote
+import re
+from urllib.parse import parse_qs, quote, urlparse
 
 import jwt
 from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
@@ -19,7 +21,7 @@ from app.api.deps import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.exceptions import ok
+from app.core.exceptions import AppError, ok
 from app.core.redis_client import RedisStore, get_redis_store
 from app.models.core import SysAuditLog
 from app.services.file_service import FileService
@@ -77,6 +79,56 @@ def list_recycle_bin(
     db: Session = Depends(get_db),
 ):
     return ok(FileService.list_files(db, ctx.group_id, is_deleted=True))
+
+
+_PREVIEW_DOWNLOAD_PATH_RE = re.compile(r"^/api/v1/files/(\d+)/download$")
+
+
+@router.get("/preview-auth")
+def preview_auth(
+    x_original_uri: str | None = Header(default=None, alias="X-Original-URI"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    redis_store: RedisStore = Depends(get_redis_store),
+):
+    """Nginx auth_request endpoint for /preview/ (kkFileView) preventing unauthenticated SSRF."""
+    if credentials is not None:
+        get_current_user(credentials=credentials, settings=settings, db=db, redis_store=redis_store)
+        return Response(status_code=204)
+
+    if not x_original_uri:
+        raise AppError(401, 40101, "缺少文件预览鉴权凭据")
+
+    parsed_orig = urlparse(x_original_uri)
+    url_vals = parse_qs(parsed_orig.query).get("url")
+    if not url_vals:
+        raise AppError(401, 40101, "缺少预览目标参数")
+
+    b64_raw = url_vals[0].strip()
+    try:
+        padded = b64_raw + "=" * ((4 - len(b64_raw) % 4) % 4)
+        decoded_url = base64.b64decode(padded).decode("utf-8")
+    except Exception:
+        raise AppError(403, 40301, "预览目标地址编码非法")
+
+    expected_base = settings.BACKEND_INTERNAL_URL.rstrip("/")
+    parsed_target = urlparse(decoded_url)
+    parsed_expected = urlparse(expected_base)
+    if parsed_target.scheme != parsed_expected.scheme or parsed_target.netloc != parsed_expected.netloc:
+        raise AppError(403, 40301, "拒绝非本服务受信任域名的预览请求（SSRF 防护）")
+
+    m = _PREVIEW_DOWNLOAD_PATH_RE.match(parsed_target.path or "")
+    if not m:
+        raise AppError(403, 40301, "预览目标路径非法")
+
+    file_id = int(m.group(1))
+    token_vals = parse_qs(parsed_target.query).get("token")
+    if not token_vals or not token_vals[0]:
+        raise AppError(401, 40101, "预览目标缺少有效签名 Token")
+
+    FileService.verify_preview_token(token_vals[0], file_id)
+    return Response(status_code=204)
 
 
 @router.get("")
@@ -147,12 +199,29 @@ def _resolve_download_context(
     return ctx.group_id, ctx.user.user_id
 
 
+_UNSAFE_INLINE_MIMES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/javascript",
+    "text/javascript",
+}
+
+
 def _file_response(raw: bytes, filename: str, mime_type: str | None) -> Response:
     encoded_name = quote(filename)
+    normalized_mime = (mime_type or "application/octet-stream").split(";")[0].strip().lower()
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if normalized_mime in _UNSAFE_INLINE_MIMES or filename.lower().endswith((".html", ".htm", ".svg", ".xhtml", ".js")):
+        normalized_mime = "application/octet-stream"
+        headers["Content-Security-Policy"] = "sandbox"
     return Response(
         content=raw,
-        media_type=mime_type or "application/octet-stream",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+        media_type=normalized_mime,
+        headers=headers,
     )
 
 

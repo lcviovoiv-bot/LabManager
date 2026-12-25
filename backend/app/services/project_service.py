@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AppError
 from app.models.core import SysAuditLog, SysGroupMember, SysUser
 from app.models.lab import ExperimentData, ProgressReport, Project, ProjectHandover
+from app.services.approval_service import ApprovalService
 from app.services.stock_service import StockService
 
 ALLOWED_TRANSITIONS = {
@@ -398,6 +399,11 @@ class ProjectService:
             status="PENDING",
         )
         db.add(ho)
+        db.flush()
+        try:
+            ApprovalService.ensure_instance(db, group_id, "HANDOVER", ho.id, actual_from)
+        except AppError:
+            pass
         db.commit()
         db.refresh(ho)
         return {
@@ -456,11 +462,55 @@ class ProjectService:
         if claim.rowcount != 1:
             db.rollback()
             raise AppError(409, 40901, "交接单已被其他操作处理")
+        ApprovalService.cancel_pending_instance(db, group_id, "HANDOVER", ho.id, reason="课题交接单已撤销")
         db.commit()
         return {"handoverId": handover_id, "status": "CANCELLED"}
 
     @staticmethod
-    def approve_handover(db: Session, group_id: int, handover_id: int, approver_id: int) -> dict[str, Any]:
+    def reject_handover(
+        db: Session, group_id: int, handover_id: int, approver_id: int, reason: str = ""
+    ) -> dict[str, Any]:
+        ho = db.execute(
+            select(ProjectHandover).where(
+                ProjectHandover.id == handover_id,
+                ProjectHandover.group_id == group_id,
+            )
+        ).scalar_one_or_none()
+        if ho is None:
+            raise AppError(404, 40401, "课题交接单不存在或不属于当前课题组")
+        if ho.status != "PENDING":
+            raise AppError(409, 40901, f"交接单当前状态为 {ho.status}，不可驳回")
+        if ho.from_user_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：移交人不可驳回本人课题交接单")
+
+        ApprovalService.reject_instance(
+            db=db,
+            group_id=group_id,
+            biz_type="HANDOVER",
+            biz_id=ho.id,
+            applicant_id=ho.from_user_id,
+            approver_id=approver_id,
+            reason=reason or "课题交接驳回",
+        )
+        claim = db.execute(
+            update(ProjectHandover)
+            .where(
+                ProjectHandover.id == ho.id,
+                ProjectHandover.group_id == group_id,
+                ProjectHandover.status == "PENDING",
+            )
+            .values(status="REJECTED")
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "课题交接单已被其他审批人处理")
+        db.commit()
+        return {"handoverId": ho.id, "projectId": ho.project_id, "status": "REJECTED"}
+
+    @staticmethod
+    def approve_handover(
+        db: Session, group_id: int, handover_id: int, approver_id: int, comment: str = ""
+    ) -> dict[str, Any]:
         ho = db.execute(
             select(ProjectHandover).where(
                 ProjectHandover.id == handover_id,
@@ -473,6 +523,28 @@ class ProjectService:
             raise AppError(409, 40901, f"交接单当前状态为 {ho.status}，不可重复审批")
         if ho.from_user_id == approver_id:
             raise AppError(403, 40301, "严禁自审：移交人不可审批本人课题交接单")
+
+        instance, is_final = ApprovalService.approve_step(
+            db=db,
+            group_id=group_id,
+            biz_type="HANDOVER",
+            biz_id=ho.id,
+            applicant_id=ho.from_user_id,
+            approver_id=approver_id,
+            comment=comment or "课题交接审批通过",
+        )
+        if not is_final:
+            ApprovalService.notify_user(
+                db, group_id, ho.from_user_id, "课题交接审批进展", f"课题交接单 #{ho.id} 已通过一级审批，待下一级审批。"
+            )
+            db.commit()
+            return {
+                "handoverId": ho.id,
+                "projectId": ho.project_id,
+                "status": "PENDING",
+                "approvalInstanceId": instance.id,
+                "approvalPendingNextStep": True,
+            }
 
         claim = db.execute(
             update(ProjectHandover)

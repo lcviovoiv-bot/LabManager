@@ -264,7 +264,28 @@ def _dispatch_approval(
         from app.services.member_admin_service import LeaveService
 
         return LeaveService.review_leave(db, ctx.group_id, lid, ctx.user.user_id, approve, reason)
-    if raw.isdigit():
+    if raw.startswith("RESERVATION-"):
+        rid = _parse_id_suffix(raw, "RESERVATION-", task_id)
+        from app.services.instrument_service import InstrumentService
+
+        if approve:
+            return InstrumentService.approve_reservation(db, ctx.group_id, rid, ctx.user.user_id, comment=reason)
+        return InstrumentService.reject_reservation(db, ctx.group_id, rid, ctx.user.user_id, reason=reason)
+    if raw.startswith("HANDOVER-"):
+        hid = _parse_id_suffix(raw, "HANDOVER-", task_id)
+        from app.services.project_service import ProjectService
+
+        if approve:
+            return ProjectService.approve_handover(db, ctx.group_id, hid, ctx.user.user_id, comment=reason)
+        return ProjectService.reject_handover(db, ctx.group_id, hid, ctx.user.user_id, reason=reason)
+    if raw.startswith("STOCK_CLAIM-"):
+        uid = _parse_id_suffix(raw, "STOCK_CLAIM-", task_id)
+        from app.services.stock_service import StockService
+
+        if approve:
+            return StockService.approve_controlled_claim(db, ctx.group_id, uid, ctx.user.user_id, comment=reason)
+        return StockService.reject_controlled_claim(db, ctx.group_id, uid, ctx.user.user_id, reason=reason)
+    if raw.isascii() and raw.isdigit():
         rid = int(raw)
         if rid <= 0:
             raise AppError(400, 40001, f"无法识别的审批任务编号: {task_id}")
@@ -453,7 +474,7 @@ def export_group_archive(
     # Collect current-version binary files (bounded to prevent OOM on huge archives)
     from app.services.file_service import _storage_root
 
-    storage_root = _storage_root()
+    storage_root = _storage_root().resolve()
     file_blobs: dict[str, bytes] = {}
     total_bytes = 0
     max_archive_bytes = 500 * 1024 * 1024
@@ -468,7 +489,9 @@ def export_group_archive(
     for fobj, ver in file_objs:
         if total_bytes >= max_archive_bytes:
             break
-        p = storage_root / ver.object_key
+        p = (storage_root / ver.object_key).resolve()
+        if not p.is_relative_to(storage_root):
+            continue
         if p.exists() and p.is_file():
             data = p.read_bytes()
             safe_archive_name = f"{fobj.id}_v{fobj.current_version}_{PathName(fobj.file_name)}"

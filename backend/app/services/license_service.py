@@ -331,7 +331,40 @@ class LicenseService:
             db.commit()
             self._write_heartbeat_ts(now)
 
-        # P1-4: 7-day hardware fingerprint drift grace period using grace_started_at
+        # P0-1: Always check valid_from and expire_dt BEFORE hardware drift grace!
+        # Expired or not-yet-valid licenses MUST immediately become READ_ONLY (no post-expiry writable grace).
+        if lic.valid_from is not None and now.date() < lic.valid_from:
+            state = LicenseState(
+                status="NOT_YET_VALID",
+                read_only=True,
+                reason=f"授权尚未到生效日期（生效日 {lic.valid_from.isoformat()}），暂处于只读保护模式",
+                license_id=lic_id,
+                institution_name=lic.instance_name,
+                expire_at=expire_dt.isoformat(),
+                max_groups=lic.max_groups,
+                max_users=lic.max_users,
+                days_remaining=days_remaining,
+            )
+            self._set_cache(state, now_mono)
+            return state
+
+        if now > expire_dt:
+            state = LicenseState(
+                status="READ_ONLY",
+                read_only=True,
+                reason="授权已到期，系统已降级为永久只读与导出模式（仅保留查询、导出与导入新授权）",
+                license_id=lic_id,
+                institution_name=lic.instance_name,
+                expire_at=expire_dt.isoformat(),
+                max_groups=lic.max_groups,
+                max_users=lic.max_users,
+                days_remaining=0,
+            )
+            self._set_cache(state, now_mono)
+            return state
+
+        # Hardware fingerprint drift grace period: capped at expire_dt, and grace_started_at is NEVER reset
+        # on temporary fingerprint restoration (prevents infinite 7-day grace-period reset loop).
         fp_matched = self.match_fingerprint(payload.get("hardwareFingerprint") or {}, self.read_host_fingerprint())
         if not fp_matched:
             if lic.grace_started_at is None:
@@ -343,12 +376,12 @@ class LicenseService:
                 if lic.grace_started_at.tzinfo
                 else lic.grace_started_at.replace(tzinfo=timezone.utc)
             )
-            drift_grace_end = grace_start + timedelta(days=self.settings.LICENSE_GRACE_DAYS)
+            drift_grace_end = min(grace_start + timedelta(days=self.settings.LICENSE_GRACE_DAYS), expire_dt)
             if now <= drift_grace_end:
                 state = LicenseState(
                     status="GRACE_PERIOD",
                     read_only=False,
-                    reason=f"检测到宿主机硬件变更，已进入 {self.settings.LICENSE_GRACE_DAYS} 天宽限期，请及时申请更换 License",
+                    reason=f"检测到宿主机硬件变更，已进入 {self.settings.LICENSE_GRACE_DAYS} 天宽限期（不超过授权到期日），请及时申请更换 License",
                     license_id=lic_id,
                     institution_name=lic.instance_name,
                     expire_at=expire_dt.isoformat(),
@@ -370,63 +403,18 @@ class LicenseService:
                 )
             self._set_cache(state, now_mono)
             return state
-        elif lic.grace_started_at is not None:
-            lic.grace_started_at = None
-            db.commit()
 
-        if lic.valid_from is not None and now.date() < lic.valid_from:
-            state = LicenseState(
-                status="NOT_YET_VALID",
-                read_only=True,
-                reason=f"授权尚未到生效日期（生效日 {lic.valid_from.isoformat()}），暂处于只读保护模式",
-                license_id=lic_id,
-                institution_name=lic.instance_name,
-                expire_at=expire_dt.isoformat(),
-                max_groups=lic.max_groups,
-                max_users=lic.max_users,
-                days_remaining=days_remaining,
-            )
-            self._set_cache(state, now_mono)
-            return state
-
-        grace_end = expire_dt + timedelta(days=self.settings.LICENSE_GRACE_DAYS)
-
-        if now <= expire_dt:
-            state = LicenseState(
-                status="ACTIVE",
-                read_only=False,
-                reason="授权正常",
-                license_id=lic_id,
-                institution_name=lic.instance_name,
-                expire_at=expire_dt.isoformat(),
-                max_groups=lic.max_groups,
-                max_users=lic.max_users,
-                days_remaining=days_remaining,
-            )
-        elif now <= grace_end:
-            state = LicenseState(
-                status="GRACE_PERIOD",
-                read_only=False,
-                reason=f"授权已过期，当前处于 {self.settings.LICENSE_GRACE_DAYS} 天宽限期内，请尽快续期",
-                license_id=lic_id,
-                institution_name=lic.instance_name,
-                expire_at=expire_dt.isoformat(),
-                max_groups=lic.max_groups,
-                max_users=lic.max_users,
-                days_remaining=0,
-            )
-        else:
-            state = LicenseState(
-                status="READ_ONLY",
-                read_only=True,
-                reason="授权已超过宽限期，系统已降级为永久只读与导出模式",
-                license_id=lic_id,
-                institution_name=lic.instance_name,
-                expire_at=expire_dt.isoformat(),
-                max_groups=lic.max_groups,
-                max_users=lic.max_users,
-                days_remaining=0,
-            )
+        state = LicenseState(
+            status="ACTIVE",
+            read_only=False,
+            reason="授权正常",
+            license_id=lic_id,
+            institution_name=lic.instance_name,
+            expire_at=expire_dt.isoformat(),
+            max_groups=lic.max_groups,
+            max_users=lic.max_users,
+            days_remaining=days_remaining,
+        )
 
         self._set_cache(state, now_mono)
         return state

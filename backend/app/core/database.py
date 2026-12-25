@@ -20,12 +20,21 @@ def init_engine(database_url: str) -> None:
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
         connect_args["timeout"] = 30
-    _engine = create_engine(
-        database_url,
-        pool_pre_ping=True,
-        future=True,
-        connect_args=connect_args,
-    )
+    engine_kwargs: dict = {
+        "pool_pre_ping": True,
+        "future": True,
+        "connect_args": connect_args,
+    }
+    if not database_url.startswith("sqlite"):
+        engine_kwargs.update(
+            {
+                "pool_size": 10,
+                "max_overflow": 20,
+                "pool_recycle": 1800,
+                "isolation_level": "READ COMMITTED",
+            }
+        )
+    _engine = create_engine(database_url, **engine_kwargs)
     if database_url.startswith("sqlite"):
         @event.listens_for(_engine, "connect")
         def _set_sqlite_pragma(dbapi_conn, _conn_record):

@@ -68,6 +68,7 @@ class PurchaseRequest(Base):
     supplier_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False)
     freeze_released: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    frozen_remaining: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
 
 

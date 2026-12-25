@@ -31,10 +31,11 @@ PURCHASE_TRANSITIONS: dict[str, set[str]] = {
 
 
 def compute_unreleased_purchase_freeze(db: Session, group_id: int, pr: PurchaseRequest) -> Decimal:
-    """Compute unreleased frozen budget remaining for a purchase from immutable budget_ledger entries."""
+    """Compute unreleased frozen budget remaining for a purchase (scoped to pr.budget_item_id)."""
     manual_freeze = db.execute(
         select(func.coalesce(func.sum(BudgetLedger.amount), 0)).where(
             BudgetLedger.group_id == group_id,
+            BudgetLedger.budget_item_id == pr.budget_item_id,
             BudgetLedger.ref_type == "PURCHASE",
             BudgetLedger.ref_id == pr.id,
             BudgetLedger.biz_type == "FREEZE",
@@ -43,6 +44,7 @@ def compute_unreleased_purchase_freeze(db: Session, group_id: int, pr: PurchaseR
     manual_unfreeze = db.execute(
         select(func.coalesce(func.sum(BudgetLedger.amount), 0)).where(
             BudgetLedger.group_id == group_id,
+            BudgetLedger.budget_item_id == pr.budget_item_id,
             BudgetLedger.ref_type == "PURCHASE",
             BudgetLedger.ref_id == pr.id,
             BudgetLedger.biz_type == "UNFREEZE",
@@ -50,7 +52,11 @@ def compute_unreleased_purchase_freeze(db: Session, group_id: int, pr: PurchaseR
     ).scalar_one()
 
     reimb_ids = db.execute(
-        select(Reimbursement.id).where(Reimbursement.group_id == group_id, Reimbursement.purchase_id == pr.id)
+        select(Reimbursement.id).where(
+            Reimbursement.group_id == group_id,
+            Reimbursement.budget_item_id == pr.budget_item_id,
+            Reimbursement.purchase_id == pr.id,
+        )
     ).fetchall()
     reimb_id_list = [int(r[0]) for r in reimb_ids]
     reimb_unfreeze = Decimal("0")
@@ -58,6 +64,7 @@ def compute_unreleased_purchase_freeze(db: Session, group_id: int, pr: PurchaseR
         reimb_unfreeze = db.execute(
             select(func.coalesce(func.sum(BudgetLedger.amount), 0)).where(
                 BudgetLedger.group_id == group_id,
+                BudgetLedger.budget_item_id == pr.budget_item_id,
                 BudgetLedger.ref_type == "REIMBURSEMENT",
                 BudgetLedger.ref_id.in_(reimb_id_list),
                 BudgetLedger.biz_type == "UNFREEZE",
@@ -84,6 +91,7 @@ def serialize_purchase(db: Session, p: PurchaseRequest) -> dict[str, Any]:
         "actualAmount": float(p.actual_amount) if p.actual_amount is not None else None,
         "status": p.status,
         "freezeReleased": bool(p.freeze_released),
+        "frozenRemaining": float(q2(p.frozen_remaining or Decimal("0.00"))),
         "createdAt": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else None,
         "quotes": [
             {
@@ -263,7 +271,7 @@ class PurchaseService:
                 PurchaseRequest.group_id == group_id,
                 PurchaseRequest.status == "PENDING",
             )
-            .values(status="APPROVED", freeze_released=0)
+            .values(status="APPROVED", freeze_released=0, frozen_remaining=q2(pr.estimated_amount))
         )
         if claim.rowcount != 1:
             db.rollback()
@@ -424,27 +432,40 @@ class PurchaseService:
         if target == "CANCELLED":
             ApprovalService.cancel_pending_instance(db, group_id, "PURCHASE", pr.id, reason="采购单已取消")
 
-        # Release any unreleased frozen budget on cancellation or closure
-        unreleased = compute_unreleased_purchase_freeze(db, group_id, pr)
+        # P0-2: Atomically claim remaining frozen_remaining on cancellation or closure (never double-unfreeze)
         released_now = Decimal("0.00")
-        if target in ("CANCELLED", "CLOSED") and unreleased > Decimal("0.00"):
-            rel_claim = db.execute(
-                update(PurchaseRequest)
-                .where(PurchaseRequest.id == pr.id, PurchaseRequest.freeze_released == 0)
-                .values(freeze_released=1)
-            )
-            if rel_claim.rowcount == 1 or target == "CLOSED":
-                BudgetService.unfreeze(
-                    db=db,
-                    group_id=group_id,
-                    budget_item_id=pr.budget_item_id,
-                    amount=unreleased,
-                    ref_type="PURCHASE",
-                    ref_id=pr.id,
-                    operator_id=operator_id,
-                    remark=f"采购单 #{pr.id} {('取消' if target == 'CANCELLED' else '结案')}释放剩余冻结预算",
+        if target in ("CANCELLED", "CLOSED"):
+            pr_stmt = select(PurchaseRequest).where(
+                PurchaseRequest.id == pr.id,
+                PurchaseRequest.group_id == group_id,
+            ).execution_options(populate_existing=True)
+            if db.bind is not None and db.bind.dialect.name != "sqlite":
+                pr_stmt = pr_stmt.with_for_update()
+            fresh_pr = db.execute(pr_stmt).scalar_one()
+            ledger_unreleased = compute_unreleased_purchase_freeze(db, group_id, fresh_pr)
+            cur_rem = min(q2(fresh_pr.frozen_remaining or Decimal("0.00")), ledger_unreleased)
+            if cur_rem > Decimal("0.00"):
+                rel_claim = db.execute(
+                    update(PurchaseRequest)
+                    .where(
+                        PurchaseRequest.id == pr.id,
+                        PurchaseRequest.group_id == group_id,
+                        PurchaseRequest.frozen_remaining >= cur_rem,
+                    )
+                    .values(frozen_remaining=Decimal("0.00"), freeze_released=1)
                 )
-                released_now = unreleased
+                if rel_claim.rowcount == 1:
+                    BudgetService.unfreeze(
+                        db=db,
+                        group_id=group_id,
+                        budget_item_id=pr.budget_item_id,
+                        amount=cur_rem,
+                        ref_type="PURCHASE",
+                        ref_id=pr.id,
+                        operator_id=operator_id,
+                        remark=f"采购单 #{pr.id} {('取消' if target == 'CANCELLED' else '结案')}释放剩余冻结预算",
+                    )
+                    released_now = cur_rem
 
         db.add(
             SysAuditLog(

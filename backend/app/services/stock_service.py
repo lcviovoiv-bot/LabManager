@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AppError
 from app.models.core import SysAuditLog, SysGroupMember, SysRole, SysUser
 from app.models.lab import Material, Notification, StockBatch, StockIdempotency, StockUsage
+from app.services.approval_service import ApprovalService
 from app.services.budget_service import q2
 from app.utils.cas_validator import is_valid_cas
 from app.utils.label_generator import render_batch_label_svg
@@ -378,6 +379,41 @@ class StockService:
                 f"管控试剂【{mat.name}】账面余量不足（可用 {total_avail}{mat.base_unit}，申请 {req_qty}{mat.base_unit}），已强阻断",
             )
 
+        if is_controlled and source == "DIRECT_CLAIM":
+            pending_usage = StockUsage(
+                group_id=group_id,
+                material_id=material_id,
+                batch_id=None,
+                quantity=req_qty,
+                source="DIRECT_CLAIM",
+                usage_status="PENDING_APPROVAL",
+                ref_id=ref_id,
+                operator_id=operator_id,
+            )
+            db.add(pending_usage)
+            db.flush()
+            try:
+                ApprovalService.ensure_instance(db, group_id, "STOCK_CLAIM", pending_usage.id, operator_id)
+            except AppError:
+                pass
+            cls._notify_group_managers(
+                db,
+                group_id,
+                title=f"管控试剂领用待审批：{mat.name}",
+                content=f"成员申请领用管控试剂【{mat.name}】{req_qty}{mat.base_unit}（领用单 #{pending_usage.id}），请及时审批。",
+            )
+            return {
+                "usageId": pending_usage.id,
+                "materialId": material_id,
+                "materialName": mat.name,
+                "requested": float(req_qty),
+                "deducted": 0.0,
+                "shortage": 0.0,
+                "status": "PENDING_APPROVAL",
+                "batches": [],
+                "tip": f"管控试剂【{mat.name}】已提交领用审批（#{pending_usage.id}），审批通过后将自动扣减库存。",
+            }
+
         remaining_need = req_qty
         deducted_total = Decimal("0.00")
         batch_details: list[dict[str, Any]] = []
@@ -602,3 +638,160 @@ class StockService:
             "mode": resolved_mode,
             "supplementDeductedQty": float(claimed_qty),
         }
+
+    @staticmethod
+    def list_pending_controlled_claims(db: Session, group_id: int) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(StockUsage, Material, SysUser)
+            .join(Material, Material.id == StockUsage.material_id)
+            .join(SysUser, SysUser.id == StockUsage.operator_id)
+            .where(
+                StockUsage.group_id == group_id,
+                StockUsage.usage_status == "PENDING_APPROVAL",
+            )
+            .order_by(StockUsage.id.desc())
+        ).all()
+        return [
+            {
+                "id": u.id,
+                "materialId": m.id,
+                "materialName": m.name,
+                "hazardLevel": m.hazard_level,
+                "quantity": float(q2(u.quantity)),
+                "baseUnit": m.base_unit,
+                "operatorId": u.operator_id,
+                "operatorName": usr.real_name,
+                "status": u.usage_status,
+                "createdAt": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u, m, usr in rows
+        ]
+
+    @classmethod
+    def approve_controlled_claim(
+        cls, db: Session, group_id: int, usage_id: int, approver_id: int, comment: str = ""
+    ) -> dict[str, Any]:
+        usage = db.execute(
+            select(StockUsage).where(StockUsage.id == usage_id, StockUsage.group_id == group_id)
+        ).scalar_one_or_none()
+        if usage is None:
+            raise AppError(404, 40401, "管控试剂领用单不存在或不属于当前课题组")
+        if usage.usage_status != "PENDING_APPROVAL":
+            raise AppError(409, 40901, f"当前领用单状态为 {usage.usage_status}，不可重复审批")
+        if usage.operator_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：领用申请人不可审批本人管控试剂领用单")
+
+        instance, is_final = ApprovalService.approve_step(
+            db=db,
+            group_id=group_id,
+            biz_type="STOCK_CLAIM",
+            biz_id=usage.id,
+            applicant_id=usage.operator_id,
+            approver_id=approver_id,
+            comment=comment or "管控试剂领用审批通过",
+        )
+        if not is_final:
+            ApprovalService.notify_user(
+                db, group_id, usage.operator_id, "管控试剂审批进展", f"管控试剂领用单 #{usage.id} 已通过一级审批，待下一级审批。"
+            )
+            db.commit()
+            return {
+                "usageId": usage.id,
+                "materialId": usage.material_id,
+                "status": "PENDING_APPROVAL",
+                "approvalInstanceId": instance.id,
+                "approvalPendingNextStep": True,
+            }
+
+        claim = db.execute(
+            update(StockUsage)
+            .where(
+                StockUsage.id == usage.id,
+                StockUsage.group_id == group_id,
+                StockUsage.usage_status == "PENDING_APPROVAL",
+            )
+            .values(usage_status="APPROVED")
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "该管控试剂领用单已被其他审批人处理")
+
+        try:
+            deduction = cls.deduct_fefo(
+                db=db,
+                group_id=group_id,
+                material_id=usage.material_id,
+                quantity=q2(usage.quantity),
+                source="APPROVED_CONTROLLED_CLAIM",
+                operator_id=usage.operator_id,
+                ref_id=usage.id,
+            )
+        except Exception:
+            db.rollback()
+            raise
+
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=approver_id,
+                action="STOCK_CONTROLLED_CLAIM_APPROVE",
+                resource_type="STOCK_USAGE",
+                resource_id=str(usage.id),
+                detail=json.dumps(
+                    {"materialId": usage.material_id, "quantity": float(q2(usage.quantity)), "batches": deduction["batches"]},
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        db.commit()
+        deduction["usageId"] = usage.id
+        deduction["approvalStatus"] = "APPROVED"
+        return deduction
+
+    @staticmethod
+    def reject_controlled_claim(
+        db: Session, group_id: int, usage_id: int, approver_id: int, reason: str = ""
+    ) -> dict[str, Any]:
+        usage = db.execute(
+            select(StockUsage).where(StockUsage.id == usage_id, StockUsage.group_id == group_id)
+        ).scalar_one_or_none()
+        if usage is None:
+            raise AppError(404, 40401, "管控试剂领用单不存在或不属于当前课题组")
+        if usage.usage_status != "PENDING_APPROVAL":
+            raise AppError(409, 40901, f"当前领用单状态为 {usage.usage_status}，不可驳回")
+        if usage.operator_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：领用申请人不可驳回本人管控试剂领用单")
+
+        ApprovalService.reject_instance(
+            db=db,
+            group_id=group_id,
+            biz_type="STOCK_CLAIM",
+            biz_id=usage.id,
+            applicant_id=usage.operator_id,
+            approver_id=approver_id,
+            reason=reason or "管控试剂领用驳回",
+        )
+        claim = db.execute(
+            update(StockUsage)
+            .where(
+                StockUsage.id == usage.id,
+                StockUsage.group_id == group_id,
+                StockUsage.usage_status == "PENDING_APPROVAL",
+            )
+            .values(usage_status="REJECTED")
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "该管控试剂领用单已被其他审批人处理")
+        db.add(
+            SysAuditLog(
+                group_id=group_id,
+                operator_id=approver_id,
+                action="STOCK_CONTROLLED_CLAIM_REJECT",
+                resource_type="STOCK_USAGE",
+                resource_id=str(usage.id),
+                detail=json.dumps({"reason": reason}, ensure_ascii=False),
+            )
+        )
+        db.commit()
+        return {"usageId": usage.id, "materialId": usage.material_id, "status": "REJECTED"}

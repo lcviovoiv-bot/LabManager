@@ -177,40 +177,26 @@ def test_slice2_purchase_freeze_release_and_no_double_release(test_env):
     _fund_id, bi_id = _setup_fund_and_budget(client, pi_headers, total=10000.0, item_budget=5000.0)
 
     # Create an approved purchase request and freeze 1000.00
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        pr = PurchaseRequest(
-            group_id=g1,
-            budget_item_id=bi_id,
-            applicant_id=stu_id,
-            purchase_type="REAGENT",
-            estimated_amount=Decimal("1000.00"),
-            status="APPROVED",
-            freeze_released=0,
-        )
-        db.add(pr)
-        db.commit()
-        db.refresh(pr)
-        pr_id = pr.id
-
-    r_frz = client.post(
-        f"/api/v1/budget-items/{bi_id}/freeze",
-        json={"amount": 1000.0, "refType": "PURCHASE", "refId": pr_id},
-        headers=pi_headers,
+    # Create & approve a real purchase request of 1000.00 (freezes 1000.00 under refType=PURCHASE)
+    pr_resp = client.post(
+        "/api/v1/purchases",
+        json={"budgetItemId": bi_id, "purchaseType": "REAGENT", "estimatedAmount": 1000.0},
+        headers=stu_headers,
     )
-    assert r_frz.status_code == 200
-    assert r_frz.json()["data"]["frozenAmount"] == 1000.0
+    assert pr_resp.status_code == 200
+    pr_id = pr_resp.json()["data"]["id"]
+    assert client.post(f"/api/v1/purchases/{pr_id}/approve", headers=pi_headers).status_code == 200
 
-    # Also freeze a second unrelated purchase of 500.00 so frozen_amount=1500.00
+    # Also manually freeze an unrelated 500.00 so frozen_amount=1500.00
     r_frz2 = client.post(
         f"/api/v1/budget-items/{bi_id}/freeze",
-        json={"amount": 500.0, "refType": "PURCHASE", "refId": 999},
+        json={"amount": 500.0, "refType": "MANUAL", "refId": 999},
         headers=pi_headers,
     )
     assert r_frz2.status_code == 200
     assert r_frz2.json()["data"]["frozenAmount"] == 1500.0
 
-    # First reimbursement linked to pr_id (actual 950.00) -> releases 1000.00 freeze + consumes 950.00
+    # First reimbursement linked to pr_id (actual 950.00) -> releases 950.00 freeze + consumes 950.00 (remaining freeze 50.00)
     r1 = client.post(
         "/api/v1/reimbursements",
         json={"budgetItemId": bi_id, "purchaseId": pr_id, "invoiceNo": "INV-PR-001", "amount": 950.0},
@@ -220,7 +206,7 @@ def test_slice2_purchase_freeze_release_and_no_double_release(test_env):
     app1 = client.post(f"/api/v1/reimbursements/{r1.json()['data']['id']}/approve", headers=pi_headers)
     assert app1.status_code == 200
 
-    # Second reimbursement mistakenly linked to the SAME pr_id (50.00) -> must NOT double-release freeze!
+    # Second reimbursement linked to pr_id (50.00) -> releases remaining 50.00 freeze (frozen_remaining hits 0)
     r2 = client.post(
         "/api/v1/reimbursements",
         json={"budgetItemId": bi_id, "purchaseId": pr_id, "invoiceNo": "INV-PR-002", "amount": 50.0},

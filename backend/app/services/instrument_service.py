@@ -12,6 +12,7 @@ from app.core.exceptions import AppError
 from app.models.core import SysGroupMember, SysUser
 from app.models.ext import Instrument
 from app.models.lab import Reservation
+from app.services.approval_service import ApprovalService
 from app.utils.time_util import iso_utc, now_naive_utc, to_naive_utc
 
 _LOCK_GUARD = threading.Lock()
@@ -189,6 +190,12 @@ class InstrumentService:
                 note=note.strip() if note else None,
             )
             db.add(resv)
+            db.flush()
+            if initial_status == "PENDING":
+                try:
+                    ApprovalService.ensure_instance(db, inst.group_id, "RESERVATION", resv.id, user_id)
+                except AppError:
+                    pass
             db.commit()
             db.refresh(resv)
             usr = db.get(SysUser, user_id)
@@ -211,7 +218,9 @@ class InstrumentService:
         return [_serialize_reservation(r, iname, uname) for r, iname, uname in rows]
 
     @staticmethod
-    def approve_reservation(db: Session, group_id: int, resv_id: int, approver_id: int) -> dict[str, Any]:
+    def approve_reservation(
+        db: Session, group_id: int, resv_id: int, approver_id: int, comment: str = ""
+    ) -> dict[str, Any]:
         row = db.execute(
             select(Reservation, Instrument)
             .join(Instrument, Instrument.id == Reservation.instrument_id)
@@ -222,8 +231,29 @@ class InstrumentService:
         resv, inst = row
         if inst.group_id != group_id:
             raise AppError(403, 40301, "仅仪器所属课题组管理员可审批该预约")
+        if resv.status != "PENDING":
+            raise AppError(409, 40901, "预约单当前状态不可审批或已被处理")
         if resv.user_id == approver_id:
             raise AppError(403, 40301, "严禁自审：预约人不可审批本人预约单")
+
+        instance, is_final = ApprovalService.approve_step(
+            db=db,
+            group_id=inst.group_id,
+            biz_type="RESERVATION",
+            biz_id=resv.id,
+            applicant_id=resv.user_id,
+            approver_id=approver_id,
+            comment=comment or "仪器预约审批通过",
+        )
+        if not is_final:
+            ApprovalService.notify_user(
+                db, resv.group_id, resv.user_id, "仪器预约审批进展", f"仪器【{inst.name}】预约已通过一级审批，待下一级审批。"
+            )
+            db.commit()
+            out = _serialize_reservation(resv, inst.name)
+            out["approvalInstanceId"] = instance.id
+            out["approvalPendingNextStep"] = True
+            return out
 
         claim = db.execute(
             update(Reservation)
@@ -233,6 +263,47 @@ class InstrumentService:
         if claim.rowcount != 1:
             db.rollback()
             raise AppError(409, 40901, "预约单当前状态不可审批或已被处理")
+        db.commit()
+        db.expire(resv)
+        db.refresh(resv)
+        return _serialize_reservation(resv, inst.name)
+
+    @staticmethod
+    def reject_reservation(
+        db: Session, group_id: int, resv_id: int, approver_id: int, reason: str = ""
+    ) -> dict[str, Any]:
+        row = db.execute(
+            select(Reservation, Instrument)
+            .join(Instrument, Instrument.id == Reservation.instrument_id)
+            .where(Reservation.id == resv_id)
+        ).first()
+        if row is None:
+            raise AppError(404, 40401, "预约记录不存在")
+        resv, inst = row
+        if inst.group_id != group_id:
+            raise AppError(403, 40301, "仅仪器所属课题组管理员可驳回该预约")
+        if resv.status != "PENDING":
+            raise AppError(409, 40901, "预约单当前状态不可驳回")
+        if resv.user_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：预约人不可驳回本人预约单")
+
+        ApprovalService.reject_instance(
+            db=db,
+            group_id=inst.group_id,
+            biz_type="RESERVATION",
+            biz_id=resv.id,
+            applicant_id=resv.user_id,
+            approver_id=approver_id,
+            reason=reason or "仪器预约驳回",
+        )
+        claim = db.execute(
+            update(Reservation)
+            .where(Reservation.id == resv_id, Reservation.status == "PENDING")
+            .values(status="REJECTED")
+        )
+        if claim.rowcount != 1:
+            db.rollback()
+            raise AppError(409, 40901, "预约单已被其他审批人处理")
         db.commit()
         db.expire(resv)
         db.refresh(resv)
@@ -326,6 +397,8 @@ class InstrumentService:
         if claim.rowcount != 1:
             db.rollback()
             raise AppError(409, 40901, f"当前预约状态无法流转为 {target_status}")
+        if target_status == "CANCELLED":
+            ApprovalService.cancel_pending_instance(db, inst.group_id, "RESERVATION", resv.id, reason="预约已取消")
         db.commit()
         db.expire(resv)
         db.refresh(resv)

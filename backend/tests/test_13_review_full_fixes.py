@@ -240,12 +240,11 @@ def test_purchase_approval_security_multilevel_and_lifecycle(test_env):
     assert client.post(f"/api/v1/reimbursements/{r1_id}/approve", headers=pi_h).status_code == 200
     with sf() as db:
         bi = db.get(BudgetItem, bi_id)
-        # Per test_07 contract: first linked reimbursement on an APPROVED purchase releases that purchase's
-        # entire unreleased freeze pool (8000), leaving unrelated freezes untouched.
-        assert float(bi.frozen_amount) == 0.0
+        # P0-2: partial reimbursement releases only min(frozen_remaining, reimb.amount) = 3000 -> 5000 remains frozen
+        assert float(bi.frozen_amount) == 5000.0
         assert float(bi.used_amount) == 3000.0
 
-    # A second reimbursement linked to the same purchase must NOT release freeze again (freeze_released CAS guard)
+    # Second split reimbursement of 500 releases another 500 -> 4500 remains frozen until CLOSED
     r2 = client.post(
         "/api/v1/reimbursements",
         json={"budgetItemId": bi_id, "purchaseId": p1_id, "invoiceNo": "INV-TEST-10003", "amount": 500.0},
@@ -255,7 +254,7 @@ def test_purchase_approval_security_multilevel_and_lifecycle(test_env):
     assert client.post(f"/api/v1/reimbursements/{r2.json()['data']['id']}/approve", headers=pi_h).status_code == 200
     with sf() as db:
         bi = db.get(BudgetItem, bi_id)
-        assert float(bi.frozen_amount) == 0.0
+        assert float(bi.frozen_amount) == 4500.0
         assert float(bi.used_amount) == 3500.0
 
     # Invalid transition APPROVED -> CLOSED is not allowed; must progress ORDERED -> ARRIVED -> ACCEPTED -> CLOSED

@@ -319,12 +319,11 @@ class FinanceService:
         return serialize_reimbursement(reimb)
 
     @staticmethod
-    def list_reimbursements(db: Session, group_id: int) -> list[dict[str, Any]]:
-        rows = db.execute(
-            select(Reimbursement)
-            .where(Reimbursement.group_id == group_id)
-            .order_by(Reimbursement.id.desc())
-        ).scalars().all()
+    def list_reimbursements(db: Session, group_id: int, applicant_id: int | None = None) -> list[dict[str, Any]]:
+        stmt = select(Reimbursement).where(Reimbursement.group_id == group_id)
+        if applicant_id is not None:
+            stmt = stmt.where(Reimbursement.applicant_id == applicant_id)
+        rows = db.execute(stmt.order_by(Reimbursement.id.desc())).scalars().all()
         return [serialize_reimbursement(r) for r in rows]
 
     @staticmethod
@@ -394,27 +393,35 @@ class FinanceService:
 
         release_freeze = Decimal("0.00")
         if reimb.purchase_id is not None:
-            pr = db.execute(
-                select(PurchaseRequest).where(
-                    PurchaseRequest.id == reimb.purchase_id,
-                    PurchaseRequest.group_id == group_id,
-                )
-            ).scalar_one_or_none()
-            # Only release budget freeze when purchase is genuinely approved/in-progress (never PENDING)
+            pr_stmt = select(PurchaseRequest).where(
+                PurchaseRequest.id == reimb.purchase_id,
+                PurchaseRequest.group_id == group_id,
+            )
+            if db.bind is not None and db.bind.dialect.name != "sqlite":
+                pr_stmt = pr_stmt.with_for_update()
+            pr = db.execute(pr_stmt).scalar_one_or_none()
+            # Only release partial/full budget freeze up to min(frozen_remaining, reimb.amount)
             if pr is not None and pr.freeze_released == 0 and pr.status in PURCHASE_REIMB_LINKABLE_STATUSES:
                 unreleased = compute_unreleased_purchase_freeze(db, group_id, pr)
-                max_rel = min(q2(pr.estimated_amount), unreleased)
-                res_pr = db.execute(
-                    update(PurchaseRequest)
-                    .where(
-                        PurchaseRequest.id == pr.id,
-                        PurchaseRequest.group_id == group_id,
-                        PurchaseRequest.freeze_released == 0,
+                frozen_rem = q2(pr.frozen_remaining if pr.frozen_remaining is not None else Decimal("0.00"))
+                to_release = min(frozen_rem, q2(reimb.amount), unreleased)
+                if to_release > Decimal("0.00"):
+                    new_rem = q2(frozen_rem - to_release)
+                    res_pr = db.execute(
+                        update(PurchaseRequest)
+                        .where(
+                            PurchaseRequest.id == pr.id,
+                            PurchaseRequest.group_id == group_id,
+                            PurchaseRequest.freeze_released == 0,
+                            PurchaseRequest.frozen_remaining >= to_release,
+                        )
+                        .values(
+                            frozen_remaining=PurchaseRequest.frozen_remaining - to_release,
+                            freeze_released=1 if new_rem <= Decimal("0.00") else 0,
+                        )
                     )
-                    .values(freeze_released=1)
-                )
-                if res_pr.rowcount == 1 and max_rel > Decimal("0.00"):
-                    release_freeze = max_rel
+                    if res_pr.rowcount == 1:
+                        release_freeze = to_release
 
         try:
             BudgetService.consume(
@@ -620,6 +627,37 @@ class FinanceService:
                 operator_id=operator_id,
                 remark=f"报销单 #{reimb.id} 红字冲正：{reason}",
             )
+            if reimb.purchase_id is not None:
+                pr_stmt = select(PurchaseRequest).where(
+                    PurchaseRequest.id == reimb.purchase_id,
+                    PurchaseRequest.group_id == group_id,
+                )
+                if db.bind is not None and db.bind.dialect.name != "sqlite":
+                    pr_stmt = pr_stmt.with_for_update()
+                pr = db.execute(pr_stmt).scalar_one_or_none()
+                if pr is not None and pr.status in PURCHASE_REIMB_LINKABLE_STATUSES:
+                    cur_rem = q2(pr.frozen_remaining if pr.frozen_remaining is not None else Decimal("0.00"))
+                    max_refill = q2(q2(pr.estimated_amount) - cur_rem)
+                    refill = min(amt, max_refill)
+                    if refill > Decimal("0.00"):
+                        BudgetService.freeze(
+                            db=db,
+                            group_id=group_id,
+                            budget_item_id=reimb.budget_item_id,
+                            amount=refill,
+                            ref_type="PURCHASE",
+                            ref_id=pr.id,
+                            operator_id=operator_id,
+                            remark=f"报销单 #{reimb.id} 红字冲正回补采购单 #{pr.id} 冻结预算",
+                        )
+                        db.execute(
+                            update(PurchaseRequest)
+                            .where(PurchaseRequest.id == pr.id, PurchaseRequest.group_id == group_id)
+                            .values(
+                                frozen_remaining=PurchaseRequest.frozen_remaining + refill,
+                                freeze_released=0,
+                            )
+                        )
         except Exception:
             db.rollback()
             raise

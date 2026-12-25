@@ -46,9 +46,9 @@ class CreateBudgetItemRequest(BaseModel):
 
 class FreezeBudgetRequest(BaseModel):
     amount: Decimal = Field(gt=0)
-    refType: str = Field(default="PURCHASE")
-    refId: int = Field(default=1)
-    remark: str = Field(default="采购预算冻结")
+    refType: str = Field(default="MANUAL")
+    refId: int = Field(default=0)
+    remark: str = Field(default="手动预算冻结")
 
 
 class ApproveActionBody(BaseModel):
@@ -115,7 +115,7 @@ def create_fund(
 
 @router.get("/funds")
 def list_funds(
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
     db: Session = Depends(get_db),
 ):
     rows = db.execute(select(Fund).where(Fund.group_id == ctx.group_id).order_by(Fund.id.desc())).scalars().all()
@@ -174,9 +174,10 @@ def list_purchases(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    rows = db.execute(
-        select(PurchaseRequest).where(PurchaseRequest.group_id == ctx.group_id).order_by(PurchaseRequest.id.desc())
-    ).scalars().all()
+    stmt = select(PurchaseRequest).where(PurchaseRequest.group_id == ctx.group_id)
+    if ctx.role_code == "MEMBER":
+        stmt = stmt.where(PurchaseRequest.applicant_id == ctx.user.user_id)
+    rows = db.execute(stmt.order_by(PurchaseRequest.id.desc())).scalars().all()
     return ok([serialize_purchase(db, p) for p in rows])
 
 
@@ -252,13 +253,21 @@ def list_budget_items(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    return ok(FinanceService.list_budget_items(db, ctx.group_id))
+    items = FinanceService.list_budget_items(db, ctx.group_id)
+    if ctx.role_code == "MEMBER":
+        return ok(
+            [
+                {"id": it["id"], "fundId": it["fundId"], "fundName": it["fundName"], "category": it["category"]}
+                for it in items
+            ]
+        )
+    return ok(items)
 
 
 @router.get("/budget-items/{budget_item_id}/ledger")
 def list_budget_ledger(
     budget_item_id: int,
-    ctx: TenantContext = Depends(get_tenant_context),
+    ctx: TenantContext = Depends(require_roles("PI", "FINANCE_ADMIN", "GROUP_ADMIN")),
     db: Session = Depends(get_db),
 ):
     return ok(FinanceService.list_budget_ledger(db, ctx.group_id, budget_item_id))
@@ -271,12 +280,13 @@ def freeze_budget(
     ctx: TenantContext = Depends(require_permission("budget:manage")),
     db: Session = Depends(get_db),
 ):
+    # Always force ref_type="MANUAL" to prevent forging PURCHASE ledger records
     item = BudgetService.freeze(
         db=db,
         group_id=ctx.group_id,
         budget_item_id=budget_item_id,
         amount=req.amount,
-        ref_type=req.refType,
+        ref_type="MANUAL",
         ref_id=req.refId,
         operator_id=ctx.user.user_id,
         remark=req.remark,
@@ -299,12 +309,13 @@ def unfreeze_budget(
     ctx: TenantContext = Depends(require_permission("budget:manage")),
     db: Session = Depends(get_db),
 ):
+    # Always force ref_type="MANUAL" to prevent forging PURCHASE ledger records
     item = BudgetService.unfreeze(
         db=db,
         group_id=ctx.group_id,
         budget_item_id=budget_item_id,
         amount=req.amount,
-        ref_type=req.refType,
+        ref_type="MANUAL",
         ref_id=req.refId,
         operator_id=ctx.user.user_id,
         remark=req.remark or "手动解冻预算",
@@ -316,7 +327,7 @@ def unfreeze_budget(
             action="BUDGET_MANUAL_UNFREEZE",
             resource_type="BUDGET_ITEM",
             resource_id=str(budget_item_id),
-            detail=json.dumps({"amount": float(req.amount), "refType": req.refType, "refId": req.refId, "remark": req.remark}, ensure_ascii=False),
+            detail=json.dumps({"amount": float(req.amount), "refType": "MANUAL", "refId": req.refId, "remark": req.remark}, ensure_ascii=False),
         )
     )
     db.commit()
@@ -368,7 +379,8 @@ def list_reimbursements(
     ctx: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ):
-    return ok(FinanceService.list_reimbursements(db, ctx.group_id))
+    applicant_filter = ctx.user.user_id if ctx.role_code == "MEMBER" else None
+    return ok(FinanceService.list_reimbursements(db, ctx.group_id, applicant_id=applicant_filter))
 
 
 @router.post("/reimbursements/{reimb_id}/approve", dependencies=[Depends(require_writable_license)])

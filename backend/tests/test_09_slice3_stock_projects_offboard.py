@@ -197,16 +197,31 @@ def test_slice3_fefo_cross_batch_soft_block_and_controlled_hard_block(test_env):
     assert too_much.status_code == 409
     assert too_much.json()["code"] == 40902
 
-    # Concurrent stress: 5 threads each claiming 40 mL from 100 mL -> strictly 2 succeed (80 mL), 3 blocked (409)
-    def _claim_ctrl():
-        return client.post(
+    # P0-4: Controlled reagent direct claim enters PENDING_APPROVAL (0 deducted until approved)
+    claim_ids = []
+    for _ in range(5):
+        c_req = client.post(
             "/api/v1/stock-usages/claim",
             json={"materialId": m_ctrl["id"], "quantity": 40},
             headers=stu_h,
-        ).status_code
+        )
+        assert c_req.status_code == 200
+        cdata = c_req.json()["data"]
+        assert cdata["status"] == "PENDING_APPROVAL"
+        assert cdata["deducted"] == 0.0
+        claim_ids.append(cdata["usageId"])
+
+    # Stock is still untouched (100.0) before PI approval
+    with get_session_factory()() as db:
+        b = db.execute(select(StockBatch).where(StockBatch.batch_code == "HNO3-01")).scalar_one()
+        assert float(b.remaining_qty) == 100.0
+
+    # Concurrent stress on approval: 5 threads approving 40 mL each from 100 mL -> strictly 2 succeed (80 mL), 3 blocked (409)
+    def _approve_ctrl(uid: int):
+        return client.post(f"/api/v1/stock-usages/{uid}/approve", headers=pi_h).status_code
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        codes = list(pool.map(lambda _: _claim_ctrl(), range(5)))
+        codes = list(pool.map(_approve_ctrl, claim_ids))
     assert codes.count(200) == 2
     assert codes.count(409) == 3
 

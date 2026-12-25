@@ -39,13 +39,22 @@ class ChangePasswordRequest(BaseModel):
     newPassword: str = Field(..., min_length=10, max_length=128)
 
 
-def _safe_decode_refresh_unverified(token: str) -> dict | None:
+def _decode_refresh_allow_expired(token: str, settings: Settings) -> dict | None:
+    """Verify HS256 signature and token type even when expired; never disable signature verification."""
     import jwt as pyjwt
 
     try:
-        return pyjwt.decode(token, options={"verify_signature": False, "verify_exp": False})
+        payload = pyjwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=["HS256"],
+            options={"verify_exp": False},
+        )
     except Exception:
         return None
+    if payload.get("typ") != "refresh":
+        return None
+    return payload
 
 
 @router.post("/login")
@@ -56,7 +65,10 @@ def login(
     settings: Settings = Depends(get_settings),
     redis_store: RedisStore = Depends(get_redis_store),
 ):
-    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    forwarded = request.headers.get("X-Real-IP") or (
+        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    )
+    client_ip = forwarded or (request.client.host if request.client and request.client.host else "unknown")
     rl_key = f"{body.username.strip()}:{client_ip}"
     if not redis_store.check_login_rate_limit(
         rl_key, settings.LOGIN_RATE_LIMIT_ATTEMPTS, settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
@@ -181,12 +193,12 @@ def logout(
     settings: Settings = Depends(get_settings),
     redis_store: RedisStore = Depends(get_redis_store),
 ):
-    # Always revoke current access token even if refresh token is expired or malformed (fixes logout failure)
+    # Always revoke current access token; verify refresh token signature (allowing expired) before revoking its JTI
     if body and body.refreshToken:
         try:
             ref_payload = decode_token(body.refreshToken, settings, expected_type="refresh")
         except AppError:
-            ref_payload = _safe_decode_refresh_unverified(body.refreshToken)
+            ref_payload = _decode_refresh_allow_expired(body.refreshToken, settings)
         if ref_payload is not None:
             if int(ref_payload.get("uid", -1)) != user.user_id:
                 raise AppError(403, 40301, "越权拦截：禁止注销他人的刷新令牌")

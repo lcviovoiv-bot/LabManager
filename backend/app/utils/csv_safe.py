@@ -6,9 +6,11 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def sanitize_csv_cell(value: Any) -> Any:
-    """Prevent Excel/WPS CSV formula injection (DDE / CWE-1236)."""
-    if isinstance(value, str) and value and value[0] in _FORMULA_PREFIXES:
-        return "'" + value
+    """Prevent Excel/WPS CSV formula injection (DDE / CWE-1236), including leading-whitespace bypasses."""
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" \t\r\n")
+        if value[0] in _FORMULA_PREFIXES or (stripped and stripped[0] in _FORMULA_PREFIXES):
+            return "'" + value
     return value
 
 

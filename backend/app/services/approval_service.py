@@ -19,9 +19,11 @@ _DEFAULT_NODES: dict[str, list[dict[str, Any]]] = {
     "LEAVE": [{"stepOrder": 1, "roleCodes": ["PI", "GROUP_ADMIN"], "minAmount": 0, "skipSelf": True}],
     "RESERVATION": [{"stepOrder": 1, "roleCodes": ["PI", "GROUP_ADMIN"], "minAmount": 0, "skipSelf": True}],
     "HANDOVER": [{"stepOrder": 1, "roleCodes": ["PI", "GROUP_ADMIN"], "minAmount": 0, "skipSelf": True}],
+    "STOCK_CLAIM": [{"stepOrder": 1, "roleCodes": ["PI", "GROUP_ADMIN"], "minAmount": 0, "skipSelf": True}],
 }
 
-_BIZ_TYPES = ("PURCHASE", "REIMBURSEMENT", "LEAVE", "RESERVATION", "HANDOVER")
+_BIZ_TYPES = ("PURCHASE", "REIMBURSEMENT", "LEAVE", "RESERVATION", "HANDOVER", "STOCK_CLAIM")
+_ALLOWED_APPROVER_ROLES = {"PI", "GROUP_ADMIN", "FINANCE_ADMIN"}
 
 
 def _now_naive() -> datetime:
@@ -54,13 +56,23 @@ class ApprovalService:
             min_amt = Decimal(str(n.get("minAmount") or 0))
             if min_amt < 0:
                 raise AppError(400, 40001, "节点 minAmount 不能为负数")
+            if n.get("skipSelf") is False:
+                raise AppError(400, 40001, "安全策略禁止关闭 skipSelf，严禁配置允许自审的审批节点")
+            norm_roles = [str(r).strip().upper() for r in role_codes]
+            invalid_roles = [r for r in norm_roles if r not in _ALLOWED_APPROVER_ROLES]
+            if invalid_roles:
+                raise AppError(
+                    400,
+                    40001,
+                    f"审批节点角色非法：{', '.join(invalid_roles)}（仅允许 {', '.join(sorted(_ALLOWED_APPROVER_ROLES))}）",
+                )
             nodes.append(
                 {
                     "stepOrder": idx + 1,
-                    "roleCodes": [str(r).strip().upper() for r in role_codes],
+                    "roleCodes": norm_roles,
                     "approverIds": [int(u) for u in approver_ids],
                     "minAmount": float(min_amt),
-                    "skipSelf": bool(n.get("skipSelf", True)),
+                    "skipSelf": True,
                     "isDelegated": bool(n.get("isDelegated", False)),
                 }
             )
@@ -93,6 +105,25 @@ class ApprovalService:
         if bt not in _BIZ_TYPES:
             raise AppError(400, 40001, f"业务类型仅支持 {', '.join(_BIZ_TYPES)}")
         norm_nodes = ApprovalService._normalize_nodes(nodes)
+        explicit_ids = {uid for node in norm_nodes for uid in node.get("approverIds", [])}
+        if explicit_ids:
+            eligible_rows = db.execute(
+                select(SysGroupMember.user_id, SysRole.role_code)
+                .join(SysRole, SysRole.id == SysGroupMember.role_id)
+                .join(SysUser, SysUser.id == SysGroupMember.user_id)
+                .where(
+                    SysGroupMember.group_id == group_id,
+                    SysGroupMember.status == 1,
+                    SysUser.status == 1,
+                    SysGroupMember.user_id.in_(explicit_ids),
+                )
+            ).all()
+            eligible_map = {int(uid): rcode for uid, rcode in eligible_rows}
+            for uid in sorted(explicit_ids):
+                if uid not in eligible_map:
+                    raise AppError(400, 40001, f"指定审批人（用户 #{uid}）不是本课题组在组活跃成员")
+                if eligible_map[uid] not in _ALLOWED_APPROVER_ROLES:
+                    raise AppError(400, 40001, f"指定审批人（用户 #{uid}）不具备审批角色权限")
         db.execute(
             update(ApprovalFlow)
             .where(ApprovalFlow.group_id == group_id, ApprovalFlow.biz_type == bt)
@@ -242,6 +273,66 @@ class ApprovalService:
         return cur_step, [t for t in pending if t.step_order == cur_step]
 
     @staticmethod
+    def _heal_orphaned_step_tasks(
+        db: Session,
+        group_id: int,
+        instance: ApprovalInstance,
+        cur_step: int,
+        cur_tasks: list[ApprovalTask],
+    ) -> list[ApprovalTask]:
+        """If all assignees of the current step departed or lost approval roles, escalate to active PI/GROUP_ADMIN."""
+        member_rows = db.execute(
+            select(SysGroupMember.user_id, SysRole.role_code)
+            .join(SysRole, SysRole.id == SysGroupMember.role_id)
+            .join(SysUser, SysUser.id == SysGroupMember.user_id)
+            .where(
+                SysGroupMember.group_id == group_id,
+                SysGroupMember.status == 1,
+                SysUser.status == 1,
+            )
+        ).all()
+        active_roles = {int(uid): rcode for uid, rcode in member_rows}
+        valid_tasks = [
+            t
+            for t in cur_tasks
+            if t.approver_id != instance.applicant_id
+            and active_roles.get(t.approver_id) in _ALLOWED_APPROVER_ROLES
+        ]
+        if valid_tasks:
+            return valid_tasks
+
+        fallback_roles = _ALLOWED_APPROVER_ROLES if instance.biz_type in ("PURCHASE", "REIMBURSEMENT") else {"PI", "GROUP_ADMIN"}
+        fallback_uids = sorted(
+            uid for uid, rcode in active_roles.items() if uid != instance.applicant_id and rcode in fallback_roles
+        )
+        if not fallback_uids:
+            return cur_tasks
+
+        now = _now_naive()
+        db.execute(
+            update(ApprovalTask)
+            .where(
+                ApprovalTask.instance_id == instance.id,
+                ApprovalTask.step_order == cur_step,
+                ApprovalTask.status == "PENDING",
+            )
+            .values(status="SKIPPED", comment="原审批人已离组或无审批权限，系统自动升级至活跃管理员", handled_at=now)
+        )
+        new_tasks: list[ApprovalTask] = []
+        for uid in fallback_uids:
+            task = ApprovalTask(
+                instance_id=instance.id,
+                step_order=cur_step,
+                approver_id=uid,
+                is_delegated=1,
+                status="PENDING",
+            )
+            db.add(task)
+            new_tasks.append(task)
+        db.flush()
+        return new_tasks
+
+    @staticmethod
     def approve_step(
         db: Session,
         group_id: int,
@@ -253,10 +344,13 @@ class ApprovalService:
         comment: str = "",
     ) -> tuple[ApprovalInstance, bool]:
         """Advance approval one step. Returns (instance, is_final_approved)."""
+        if applicant_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：申请人不可审批本人单据")
         instance = ApprovalService.ensure_instance(db, group_id, biz_type, biz_id, applicant_id, amount)
         cur_step, cur_tasks = ApprovalService.current_pending_step(db, instance.id)
         if cur_step is None:
             raise AppError(409, 40901, "审批流程已结束，无待处理节点")
+        cur_tasks = ApprovalService._heal_orphaned_step_tasks(db, group_id, instance, cur_step, cur_tasks)
 
         caller_task = next((t for t in cur_tasks if t.approver_id == approver_id), None)
         if caller_task is None:
@@ -314,10 +408,13 @@ class ApprovalService:
         amount: Decimal = Decimal("0"),
         reason: str = "",
     ) -> ApprovalInstance:
+        if applicant_id == approver_id:
+            raise AppError(403, 40301, "严禁自审：申请人不可驳回本人单据")
         instance = ApprovalService.ensure_instance(db, group_id, biz_type, biz_id, applicant_id, amount)
         cur_step, cur_tasks = ApprovalService.current_pending_step(db, instance.id)
         if cur_step is None:
             raise AppError(409, 40901, "审批流程已结束，不可再驳回")
+        cur_tasks = ApprovalService._heal_orphaned_step_tasks(db, group_id, instance, cur_step, cur_tasks)
         caller_task = next((t for t in cur_tasks if t.approver_id == approver_id), None)
         if caller_task is None:
             raise AppError(403, 40301, f"当前处于第 {cur_step} 级审批，您不是该节点的待办审批人")

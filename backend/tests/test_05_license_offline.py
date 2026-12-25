@@ -103,21 +103,21 @@ def test_grace_period_and_post_grace_readonly_downgrade(test_env):
     assert rej.status_code == 400
     assert "已过有效期" in rej.json()["message"]
 
-    # Upload a valid license expiring in 1 day, then advance clock into grace period and beyond
+    # Upload a valid license expiring in 1 day -> immediately READ_ONLY after expiry (no post-expiry writable grace)
     install_active_license(test_env, days_valid=1)
     lic_service = get_license_service(test_env["settings"])
 
     with get_session_factory()() as db:
-        grace_now = datetime.now(timezone.utc) + timedelta(days=3)
-        grace_state = lic_service.evaluate(db, now_utc=grace_now, force_refresh=True)
-        assert grace_state.status == "GRACE_PERIOD"
-        assert grace_state.read_only is False
-
-        # Simulate 10 days later (past 7-day grace period) -> READ_ONLY
-        future_now = datetime.now(timezone.utc) + timedelta(days=10)
-        ro_state = lic_service.evaluate(db, now_utc=future_now, force_refresh=True)
+        after_expiry = datetime.now(timezone.utc) + timedelta(days=3)
+        ro_state = lic_service.evaluate(db, now_utc=after_expiry, force_refresh=True)
         assert ro_state.status == "READ_ONLY"
         assert ro_state.read_only is True
+
+        # 10 days later remains READ_ONLY
+        future_now = datetime.now(timezone.utc) + timedelta(days=10)
+        ro_state2 = lic_service.evaluate(db, now_utc=future_now, force_refresh=True)
+        assert ro_state2.status == "READ_ONLY"
+        assert ro_state2.read_only is True
 
 
 def test_two_of_three_hardware_fingerprint_tolerance(test_env):

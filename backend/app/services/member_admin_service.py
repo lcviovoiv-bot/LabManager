@@ -152,6 +152,9 @@ class AdminBootstrapService:
         else:
             raise AppError(400, 40001, "必须指定 piUserId 或 piUsername 以绑定课题组导师")
 
+        if pi_user.is_super_admin == 1:
+            raise AppError(403, 40301, "安全隔离策略：禁止将系统超级管理员任命为课题组导师（PI）")
+
         role_pi = db.execute(select(SysRole).where(SysRole.role_code == "PI")).scalar_one_or_none()
         if role_pi is None:
             raise AppError(500, 50001, "系统角色未初始化，请先运行 seed")
@@ -346,6 +349,9 @@ class GroupMemberService:
         else:
             raise AppError(400, 40001, "请提供 userId 或 username")
 
+        if user.is_super_admin == 1:
+            raise AppError(403, 40301, "安全隔离策略：禁止将系统超级管理员加入课题组")
+
         membership = db.execute(
             select(SysGroupMember).where(SysGroupMember.group_id == group_id, SysGroupMember.user_id == user.id)
         ).scalar_one_or_none()
@@ -361,7 +367,6 @@ class GroupMemberService:
             membership.left_at = None
 
         GroupMemberService._upsert_profile(db, group_id, user.id, student_no, grade, research_topic)
-        user.token_version += 1
         _write_audit(
             db, group_id, actor_id, "MEMBER_ADD", "SYS_GROUP_MEMBER", str(user.id),
             {"username": user.username, "roleCode": rcode},
@@ -371,9 +376,6 @@ class GroupMemberService:
         except IntegrityError:
             db.rollback()
             raise AppError(409, 40901, "成员关系并发写入冲突，请刷新重试")
-
-        rs = redis_store or get_redis_store()
-        rs.set_token_version(user.id, user.token_version)
         return {
             "userId": user.id,
             "username": user.username,

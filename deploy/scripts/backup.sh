@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # LabManager V2.0 — 每日自动备份脚本（MySQL + License 心跳 + 共享文件卷 + MinIO，原子写入，保留 30 天）
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"

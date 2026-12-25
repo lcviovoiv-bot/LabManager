@@ -11,11 +11,12 @@ from app.core.exceptions import register_exception_handlers
 def create_app() -> FastAPI:
     settings = get_settings()
 
+    is_prod = settings.APP_ENV == "production"
     app = FastAPI(
         title=settings.APP_NAME,
         version="2.0.0",
-        openapi_url=f"{settings.API_PREFIX}/openapi.json",
-        docs_url=f"{settings.API_PREFIX}/docs",
+        openapi_url=None if is_prod else f"{settings.API_PREFIX}/openapi.json",
+        docs_url=None if is_prod else f"{settings.API_PREFIX}/docs",
         redoc_url=None,
     )
 
