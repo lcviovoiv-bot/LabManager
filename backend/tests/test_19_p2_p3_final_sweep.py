@@ -89,7 +89,7 @@ def test_p2_stock_pack_size_unit_conversion_idempotency_fingerprint_and_stocktak
         headers=_auth_headers(stu_tok, g1),
     )
     assert ok_u.status_code == 200, ok_u.text
-    assert ok_u.json()["data"]["stockDeductions"][0]["deductedQty"] == 500.0
+    assert ok_u.json()["data"]["stockDeduction"][0]["deducted"] == 500.0
 
     # Trigger soft-block shortage (request 100 mL when only 50 mL left -> shortage 50 mL), then add stock & reconcile DEDUCT_STOCK
     short_u = client.post(
